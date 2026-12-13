@@ -18,15 +18,19 @@ import 'package:vinkit_app/theme/app_theme.dart';
 class _FakeCrashlyticsBackend implements CrashlyticsBackend {
   _FakeCrashlyticsBackend({
     this.persistedOptIn = false,
+    this.nativeAppInfo,
   });
 
   @override
   bool get isSupported => true;
 
   bool persistedOptIn;
+  NativeAppInfo? nativeAppInfo;
+  bool? persistedDeveloperOptionsEnabled;
   bool collectionEnabled = false;
   int deleteUnsentCount = 0;
   int sendUnsentCount = 0;
+  int crashCallCount = 0;
   final List<FlutterErrorDetails> fatalFlutterErrors = <FlutterErrorDetails>[];
   final List<Object> recordedErrors = <Object>[];
   final List<bool> recordedFatalFlags = <bool>[];
@@ -37,6 +41,14 @@ class _FakeCrashlyticsBackend implements CrashlyticsBackend {
   Future<bool> initialize() async {
     collectionEnabled = persistedOptIn;
     return persistedOptIn;
+  }
+
+  @override
+  Future<NativeAppInfo?> loadAppInfo() async => nativeAppInfo;
+
+  @override
+  Future<void> setDeveloperOptionsEnabled(bool enabled) async {
+    persistedDeveloperOptionsEnabled = enabled;
   }
 
   @override
@@ -79,6 +91,11 @@ class _FakeCrashlyticsBackend implements CrashlyticsBackend {
   @override
   Future<void> setCustomKey(String key, Object value) async {
     customKeys[key] = value;
+  }
+
+  @override
+  void crash() {
+    crashCallCount++;
   }
 }
 
@@ -204,7 +221,8 @@ void main() {
       expect(service.isOptedIn, isTrue);
       expect(backend.collectionEnabled, isTrue);
       expect(backend.customKeys['strictness'], 'normal');
-      expect(backend.customKeys['app_version'], CrashReportingService.appVersion);
+      expect(backend.customKeys['app_version'], service.appVersion);
+      expect(backend.customKeys['package_name'], service.packageName);
 
       // Fatal Flutter and PlatformDispatcher errors are now recorded.
       final details = FlutterErrorDetails(
@@ -371,6 +389,146 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.text('Camera View (normal, paused=false)'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'tapping package name & version footer 7 times unlocks Developer Options and gates test crash controls',
+      (tester) async {
+        final backend = _FakeCrashlyticsBackend(
+          persistedOptIn: true,
+          nativeAppInfo: const NativeAppInfo(
+            packageName: 'zone.stomp.vinkit',
+            appVersion: '1.0.5+4',
+            developerOptionsEnabled: false,
+          ),
+        );
+        final crashService = CrashReportingService(backend: backend);
+        await crashService.initialize(installErrorHooks: false);
+        addTearDown(crashService.dispose);
+
+        final permissions = _FakePermissionService();
+        final controller = VinLookupController(
+          service: _FakeVinLookupService(),
+          crashReportingService: crashService,
+        );
+        addTearDown(controller.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.lightTheme,
+            home: ScannerScreen(
+              vinController: controller,
+              validator: const VinValidator(),
+              themeMode: ThemeMode.light,
+              onCycleThemeMode: () {},
+              ocrService: const _FakeOcrService(),
+              permissionService: permissions,
+              crashReportingService: crashService,
+              cameraScannerSupportedOverride: true,
+              ocrViewBuilder: (
+                context, {
+                required ocrService,
+                required validator,
+                required strictness,
+                required scanWindow,
+                required isPaused,
+                required isBarcodeMode,
+                required isContinuous,
+                required onVinRecognized,
+                required onManualEntryTap,
+                required onSwitchStrictnessToNormal,
+              }) =>
+                  const Text('Camera Ready'),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const Key('open_settings_button')));
+        await tester.pumpAndSettle();
+
+        // Developer Options are hidden initially.
+        expect(
+          find.byKey(const Key('settings_developer_options_card')),
+          findsNothing,
+        );
+        expect(find.byKey(const Key('settings_crash_app_button')), findsNothing);
+
+        // Package name and version are displayed at the bottom of Settings.
+        final versionFooter = find.byKey(
+          const Key('settings_app_version_footer'),
+        );
+        await tester.ensureVisible(versionFooter);
+        await tester.pumpAndSettle();
+
+        expect(find.text('zone.stomp.vinkit'), findsOneWidget);
+        expect(find.text('Version 1.0.5+4'), findsOneWidget);
+
+        // Tap 3 times -> countdown hint appears.
+        for (var i = 0; i < 3; i++) {
+          await tester.tap(versionFooter);
+          await tester.pump();
+        }
+        expect(
+          find.text('4 more taps to unlock Developer Options'),
+          findsOneWidget,
+        );
+        expect(crashService.isDeveloperOptionsEnabled, isFalse);
+
+        // Tap 4 more times (7 total) -> unlocks Developer Options.
+        for (var i = 0; i < 4; i++) {
+          await tester.tap(versionFooter);
+          await tester.pump();
+        }
+        await tester.pumpAndSettle();
+
+        expect(crashService.isDeveloperOptionsEnabled, isTrue);
+        expect(backend.persistedDeveloperOptionsEnabled, isTrue);
+        expect(
+          find.byKey(const Key('settings_developer_options_card')),
+          findsOneWidget,
+        );
+
+        // Test Fatal Dart Error button records a fatal error when opted in.
+        final dartFatalButton = find.byKey(
+          const Key('settings_dart_fatal_test_button'),
+        );
+        await tester.ensureVisible(dartFatalButton);
+        await tester.tap(dartFatalButton);
+        await tester.pumpAndSettle();
+
+        expect(backend.recordedErrors, isNotEmpty);
+        expect(backend.recordedFatalFlags.last, isTrue);
+
+        // Test native Crash App button requires confirmation then calls crash().
+        final crashButton = find.byKey(const Key('settings_crash_app_button'));
+        await tester.ensureVisible(crashButton);
+        await tester.tap(crashButton);
+        await tester.pumpAndSettle();
+
+        expect(find.text('Force Crash App?'), findsOneWidget);
+        expect(backend.crashCallCount, 0);
+
+        await tester.tap(find.byKey(const Key('confirm_crash_app_button')));
+        await tester.pumpAndSettle();
+
+        expect(backend.crashCallCount, 1);
+
+        // Hide Developer Options re-locks the gate.
+        final hideButton = find.byKey(
+          const Key('settings_hide_dev_options_button'),
+        );
+        await tester.ensureVisible(hideButton);
+        await tester.tap(hideButton);
+        await tester.pumpAndSettle();
+
+        expect(crashService.isDeveloperOptionsEnabled, isFalse);
+        expect(backend.persistedDeveloperOptionsEnabled, isFalse);
+        expect(
+          find.byKey(const Key('settings_developer_options_card')),
+          findsNothing,
+        );
       },
     );
   });

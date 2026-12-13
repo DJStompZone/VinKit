@@ -10,6 +10,7 @@ import 'package:vinkit_app/services/camera_permission_service.dart';
 import 'package:vinkit_app/services/crash_reporting_service.dart';
 import 'package:vinkit_app/services/ocr_image_preprocessor.dart';
 import 'package:vinkit_app/services/scanner_feedback_service.dart';
+import 'package:vinkit_app/services/vin_history_service.dart';
 import 'package:vinkit_app/services/vin_lookup_controller.dart';
 import 'package:vinkit_app/services/vin_ocr_service.dart';
 import 'package:vinkit_app/services/vin_validator.dart';
@@ -21,6 +22,7 @@ import 'package:vinkit_app/widgets/ocr_camera_view.dart';
 import 'package:vinkit_app/widgets/scanner_controls.dart';
 import 'package:vinkit_app/widgets/scanner_overlay.dart';
 import 'package:vinkit_app/widgets/settings_sheet.dart';
+import 'package:vinkit_app/widgets/vin_history_sheet.dart';
 
 /// Active recognition target on [ScannerScreen].
 enum ScannerCaptureMode {
@@ -76,6 +78,7 @@ class ScannerScreen extends StatefulWidget {
     this.ocrService,
     this.permissionService,
     this.crashReportingService,
+    this.historyService,
     this.imagePreprocessor = const OcrImagePreprocessor(),
     this.deferCameraPermissionPrompt = false,
     this.initialStrictness = VinScanStrictness.normal,
@@ -109,6 +112,9 @@ class ScannerScreen extends StatefulWidget {
 
   /// Optional opt-in crash and diagnostic reporting service.
   final CrashReportingService? crashReportingService;
+
+  /// Optional persisted VIN search history service.
+  final VinHistoryService? historyService;
 
   /// Native image preprocessor and cache manager.
   final OcrImagePreprocessor imagePreprocessor;
@@ -166,6 +172,8 @@ class _ScannerScreenState extends State<ScannerScreen>
   late final CameraPermissionService _permissionService;
   late final CrashReportingService _crashReportingService;
   late final bool _ownsCrashReportingService;
+  late final VinHistoryService _historyService;
+  late final bool _ownsHistoryService;
   final ValueNotifier<int> _switchCameraSignal = ValueNotifier<int>(0);
   final ValueNotifier<int> _resetScannerSignal = ValueNotifier<int>(0);
 
@@ -240,6 +248,13 @@ class _ScannerScreenState extends State<ScannerScreen>
     _ownsCrashReportingService = widget.crashReportingService == null;
     _crashReportingService =
         widget.crashReportingService ?? CrashReportingService();
+    final providedHistory =
+        widget.historyService ?? widget.vinController.historyService;
+    _ownsHistoryService = providedHistory == null;
+    _historyService = providedHistory ?? VinHistoryService();
+    if (!_historyService.isLoaded) {
+      unawaited(_historyService.load());
+    }
 
     final skipInitialPermissionGate =
         kIsWeb ||
@@ -814,6 +829,49 @@ class _ScannerScreenState extends State<ScannerScreen>
     }
   }
 
+  Future<void> _openHistorySheet() async {
+    if (_isScanLocked || !mounted) {
+      return;
+    }
+    setState(() => _isScanLocked = true);
+    if (!_usesUnifiedCameraView) {
+      unawaited(_stopScanning());
+    }
+
+    final selectedVin = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => VinHistorySheet(
+        historyService: _historyService,
+      ),
+    );
+
+    if (!mounted) {
+      return;
+    }
+
+    if (selectedVin != null && selectedVin.isNotEmpty) {
+      await _openVehicleResultScreen(selectedVin);
+      return;
+    }
+
+    setState(() => _isScanLocked = false);
+    if (!_usesUnifiedCameraView && _isCameraGranted) {
+      await _resumeCamera();
+    }
+  }
+
+  Future<int> _clearSearchHistory() async {
+    final removedCount = await _historyService.clearHistory();
+    unawaited(
+      _crashReportingService.logBreadcrumb(
+        'Cleared VIN search history ($removedCount entries removed)',
+      ),
+    );
+    return removedCount;
+  }
+
   Future<void> _openVehicleResultScreen(
     String vin, {
     bool startLookup = true,
@@ -967,6 +1025,8 @@ class _ScannerScreenState extends State<ScannerScreen>
             _supportsCameraScanner ? _recheckPermissionFromSettings : null,
         onResetOcrModelCache:
             supportsAndroidOcrCache ? _resetOcrModelCache : null,
+        historyCount: _historyService.count,
+        onClearHistory: _clearSearchHistory,
         extraDiagnostics: _buildScannerDiagnostics(),
         initialFeedbackVin: widget.vinController.lastVin,
       ),
@@ -1006,6 +1066,9 @@ class _ScannerScreenState extends State<ScannerScreen>
     if (_ownsCrashReportingService) {
       _crashReportingService.dispose();
     }
+    if (_ownsHistoryService) {
+      _historyService.dispose();
+    }
     WidgetsBinding.instance.removeObserver(this);
     final controller = _scannerController;
     if (controller != null) {
@@ -1018,14 +1081,19 @@ class _ScannerScreenState extends State<ScannerScreen>
   Widget build(BuildContext context) {
     final controller = _scannerController;
     if (controller == null) {
-      return DesktopVinEntryView(
-        validator: widget.validator,
-        strictness: _strictness,
-        onStrictnessChanged: _setStrictness,
-        themeMode: widget.themeMode,
-        onCycleThemeMode: widget.onCycleThemeMode,
-        onOpenSettings: () => unawaited(_openSettingsSheet()),
-        onSubmitVin: _triggerValidVinLock,
+      return ListenableBuilder(
+        listenable: _historyService,
+        builder: (context, _) => DesktopVinEntryView(
+          validator: widget.validator,
+          strictness: _strictness,
+          onStrictnessChanged: _setStrictness,
+          themeMode: widget.themeMode,
+          onCycleThemeMode: widget.onCycleThemeMode,
+          onOpenHistory: () => unawaited(_openHistorySheet()),
+          historyCount: _historyService.count,
+          onOpenSettings: () => unawaited(_openSettingsSheet()),
+          onSubmitVin: _triggerValidVinLock,
+        ),
       );
     }
 
@@ -1257,6 +1325,31 @@ class _ScannerScreenState extends State<ScannerScreen>
                                   );
                                 },
                               ),
+                            ListenableBuilder(
+                              listenable: _historyService,
+                              builder: (context, _) {
+                                final count = _historyService.count;
+                                return IconButton.filledTonal(
+                                  key: const Key('open_history_button'),
+                                  onPressed: () =>
+                                      unawaited(_openHistorySheet()),
+                                  tooltip: count > 0
+                                      ? 'Recent VIN Searches ($count)'
+                                      : 'Recent VIN Searches',
+                                  style: IconButton.styleFrom(
+                                    backgroundColor:
+                                        Colors.black.withValues(alpha: 0.66),
+                                    foregroundColor: Colors.white,
+                                  ),
+                                  icon: Badge(
+                                    isLabelVisible: count > 0,
+                                    label: Text('$count'),
+                                    child: const Icon(Icons.history_rounded),
+                                  ),
+                                );
+                              },
+                            ),
+                            const SizedBox(width: 8),
                             IconButton.filledTonal(
                               onPressed: widget.onCycleThemeMode,
                               tooltip: _themeTooltipFor(widget.themeMode),

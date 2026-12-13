@@ -19,6 +19,8 @@ class DesktopVinEntryView extends StatefulWidget {
     required this.onCycleThemeMode,
     this.strictness = VinScanStrictness.normal,
     this.onStrictnessChanged,
+    this.onOpenHistory,
+    this.historyCount = 0,
     this.onOpenSettings,
   });
 
@@ -39,6 +41,12 @@ class DesktopVinEntryView extends StatefulWidget {
 
   /// Callback invoked when the user switches matching strictness.
   final ValueChanged<VinScanStrictness>? onStrictnessChanged;
+
+  /// Optional callback opening the Recent VIN Searches history sheet.
+  final VoidCallback? onOpenHistory;
+
+  /// Number of saved VIN searches displayed on the history action badge.
+  final int historyCount;
 
   /// Optional callback opening the Settings & Diagnostics sheet.
   final VoidCallback? onOpenSettings;
@@ -160,6 +168,19 @@ class _DesktopVinEntryViewState extends State<DesktopVinEntryView> {
           ],
         ),
         actions: <Widget>[
+          if (widget.onOpenHistory != null)
+            IconButton(
+              key: const Key('open_history_button'),
+              onPressed: widget.onOpenHistory,
+              tooltip: widget.historyCount > 0
+                  ? 'Recent VIN Searches (${widget.historyCount})'
+                  : 'Recent VIN Searches',
+              icon: Badge(
+                isLabelVisible: widget.historyCount > 0,
+                label: Text('${widget.historyCount}'),
+                child: const Icon(Icons.history_rounded),
+              ),
+            ),
           IconButton(
             onPressed: widget.onCycleThemeMode,
             tooltip: _themeTooltipFor(widget.themeMode),

@@ -27,6 +27,8 @@ class SettingsSheet extends StatefulWidget {
     this.onOpenSystemSettings,
     this.onRecheckPermissions,
     this.onResetOcrModelCache,
+    this.historyCount = 0,
+    this.onClearHistory,
     this.extraDiagnostics = const <String, String>{},
     this.initialFeedbackVin,
   });
@@ -69,6 +71,13 @@ class SettingsSheet extends StatefulWidget {
   /// they can be freshly verified and re-downloaded.
   final Future<bool> Function()? onResetOcrModelCache;
 
+  /// Number of previously searched VINs currently stored in local history.
+  final int historyCount;
+
+  /// Optional callback clearing all saved VIN search history entries.
+  /// Returns the number of entries cleared.
+  final Future<int> Function()? onClearHistory;
+
   /// Snapshot of active scanner/app diagnostic key-values to attach to reports.
   final Map<String, String> extraDiagnostics;
 
@@ -80,6 +89,9 @@ class SettingsSheet extends StatefulWidget {
 }
 
 class _SettingsSheetState extends State<SettingsSheet> {
+  static const int _developerUnlockTapTarget = 7;
+  static const Duration _developerTapWindow = Duration(seconds: 3);
+
   late ThemeMode _themeMode;
   late VinScanStrictness _strictness;
   CameraPermissionState? _permissionState;
@@ -91,8 +103,13 @@ class _SettingsSheetState extends State<SettingsSheet> {
   bool _isSubmittingFeedback = false;
   bool _isResettingState = false;
   bool _isResettingOcrModels = false;
+  bool _isClearingHistory = false;
+  late int _historyCount;
   String? _actionStatusBanner;
   bool _actionStatusIsSuccess = true;
+  int _versionTapCount = 0;
+  DateTime? _lastVersionTapAt;
+  String? _developerTapHint;
 
   @override
   void initState() {
@@ -100,6 +117,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
     _themeMode = widget.themeMode;
     _strictness = widget.strictness;
     _permissionState = widget.cameraPermissionState;
+    _historyCount = widget.historyCount;
     _descriptionController = TextEditingController()
       ..addListener(_onFormChanged);
     _vinController = TextEditingController(
@@ -178,6 +196,76 @@ class _SettingsSheetState extends State<SettingsSheet> {
       setState(() => _isResettingOcrModels = false);
       _showStatusBanner(
         'Could not clear OCR model cache.',
+        isSuccess: false,
+      );
+    }
+  }
+
+  Future<void> _confirmAndClearHistory() async {
+    final clearer = widget.onClearHistory;
+    if (clearer == null || _isClearingHistory || _historyCount == 0) {
+      return;
+    }
+
+    final countLabel = _historyCount == 1
+        ? '1 saved VIN search'
+        : '$_historyCount saved VIN searches';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) {
+        final colorScheme = Theme.of(dialogContext).colorScheme;
+        return AlertDialog(
+          title: const Text('Clear VIN Search History?'),
+          content: Text(
+            'This will permanently remove $countLabel from this device.',
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              key: const Key('confirm_clear_history_button'),
+              style: FilledButton.styleFrom(
+                backgroundColor: colorScheme.error,
+                foregroundColor: colorScheme.onError,
+              ),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('Clear History'),
+            ),
+          ],
+        );
+      },
+    );
+
+    if (confirmed != true || !mounted) {
+      return;
+    }
+
+    setState(() => _isClearingHistory = true);
+    try {
+      final removedCount = await clearer();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _historyCount = 0;
+        _isClearingHistory = false;
+      });
+      _showStatusBanner(
+        removedCount == 0
+            ? 'VIN search history is already empty.'
+            : removedCount == 1
+                ? 'Cleared 1 saved VIN from search history.'
+                : 'Cleared $removedCount saved VINs from search history.',
+      );
+    } catch (_) {
+      if (!mounted) {
+        return;
+      }
+      setState(() => _isClearingHistory = false);
+      _showStatusBanner(
+        'Could not clear VIN search history.',
         isSuccess: false,
       );
     }
@@ -295,6 +383,103 @@ class _SettingsSheetState extends State<SettingsSheet> {
     }
   }
 
+  void _handleAppVersionTap() {
+    if (widget.crashReportingService.isDeveloperOptionsEnabled) {
+      _showStatusBanner('Developer Options are already unlocked.');
+      return;
+    }
+
+    final now = DateTime.now();
+    if (_lastVersionTapAt == null ||
+        now.difference(_lastVersionTapAt!) > _developerTapWindow) {
+      _versionTapCount = 0;
+    }
+    _lastVersionTapAt = now;
+    _versionTapCount++;
+
+    final remaining = _developerUnlockTapTarget - _versionTapCount;
+    if (remaining <= 0) {
+      setState(() {
+        _versionTapCount = 0;
+        _developerTapHint = null;
+      });
+      unawaited(widget.crashReportingService.setDeveloperOptionsEnabled(true));
+      _showStatusBanner('Developer Options unlocked.');
+      return;
+    }
+
+    if (_versionTapCount >= 3) {
+      final word = remaining == 1 ? 'tap' : 'taps';
+      setState(() {
+        _developerTapHint = '$remaining more $word to unlock Developer Options';
+      });
+    }
+  }
+
+  Future<void> _handleHideDeveloperOptions() async {
+    setState(() {
+      _versionTapCount = 0;
+      _developerTapHint = null;
+    });
+    await widget.crashReportingService.setDeveloperOptionsEnabled(false);
+    _showStatusBanner('Developer Options hidden.');
+  }
+
+  Future<void> _confirmAndTriggerNativeCrash() async {
+    final isOptedIn = widget.crashReportingService.isOptedIn;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) {
+        final colorScheme = Theme.of(dialogContext).colorScheme;
+        return AlertDialog(
+          title: const Text('Force Crash App?'),
+          content: Text(
+            isOptedIn
+                ? 'This will immediately terminate VinKit with a Firebase Crashlytics test crash. Reopen the app afterward so Crashlytics uploads the report.'
+                : 'Crash reporting is currently opted out. You can still force a test crash, but enable "Send Crash & Error Diagnostics" first if you want Firebase to upload the report on next launch.',
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              key: const Key('confirm_crash_app_button'),
+              style: FilledButton.styleFrom(
+                backgroundColor: colorScheme.error,
+                foregroundColor: colorScheme.onError,
+              ),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('Crash App'),
+            ),
+          ],
+        );
+      },
+    );
+
+    if (confirmed == true) {
+      widget.crashReportingService.triggerNativeTestCrash();
+    }
+  }
+
+  Future<void> _handleTriggerDartFatalError() async {
+    final recorded =
+        await widget.crashReportingService.triggerFatalDartTestError();
+    if (!mounted) {
+      return;
+    }
+    if (recorded) {
+      _showStatusBanner(
+        'Fatal Dart test error recorded to Firebase Crashlytics.',
+      );
+    } else {
+      _showStatusBanner(
+        'Enable Crashlytics opt-in on a supported platform to record a fatal Dart test error.',
+        isSuccess: false,
+      );
+    }
+  }
+
   String _permissionLabel(CameraPermissionState? state) {
     return switch (state) {
       CameraPermissionState.granted => 'Granted',
@@ -373,7 +558,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
                             ),
                           ),
                           Text(
-                            'VinKit v${CrashReportingService.appVersion} • Privacy, cache & feedback',
+                            'VinKit v${widget.crashReportingService.appVersion} • Privacy, cache & feedback',
                             style: theme.textTheme.bodySmall?.copyWith(
                               color: colorScheme.onSurfaceVariant,
                             ),
@@ -781,6 +966,31 @@ class _SettingsSheetState extends State<SettingsSheet> {
                                       ),
                                 label: const Text('Reset OCR Model Cache'),
                               ),
+                            if (widget.onClearHistory != null)
+                              OutlinedButton.icon(
+                                key: const Key('settings_clear_history_button'),
+                                onPressed: (_isClearingHistory ||
+                                        _historyCount == 0)
+                                    ? null
+                                    : () => unawaited(_confirmAndClearHistory()),
+                                icon: _isClearingHistory
+                                    ? const SizedBox(
+                                        width: 16,
+                                        height: 16,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                        ),
+                                      )
+                                    : const Icon(
+                                        Icons.delete_sweep_outlined,
+                                        size: 18,
+                                      ),
+                                label: Text(
+                                  _historyCount > 0
+                                      ? 'Clear VIN History ($_historyCount)'
+                                      : 'Clear VIN History',
+                                ),
+                              ),
                           ],
                         ),
                       ],
@@ -906,6 +1116,136 @@ class _SettingsSheetState extends State<SettingsSheet> {
                           ),
                         ),
                       ],
+                    ),
+                  ),
+                ),
+
+                // 5. Developer Options (unlocked via 7 taps on version footer)
+                if (widget
+                    .crashReportingService.isDeveloperOptionsEnabled) ...<Widget>[
+                  const SizedBox(height: 12),
+                  Card(
+                    key: const Key('settings_developer_options_card'),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(16),
+                      side: BorderSide(
+                        color: colorScheme.error.withValues(alpha: 0.4),
+                      ),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          Row(
+                            children: <Widget>[
+                              Icon(
+                                Icons.developer_mode_rounded,
+                                size: 18,
+                                color: colorScheme.error,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  'Developer Options',
+                                  style: theme.textTheme.titleSmall?.copyWith(
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                              ),
+                              TextButton(
+                                key: const Key(
+                                  'settings_hide_dev_options_button',
+                                ),
+                                onPressed: () =>
+                                    unawaited(_handleHideDeveloperOptions()),
+                                child: const Text('Hide'),
+                              ),
+                            ],
+                          ),
+                          if (!isOptedIn) ...<Widget>[
+                            const SizedBox(height: 6),
+                            Text(
+                              'Note: Crash reporting is currently opted out. Enable it above if you want test crashes uploaded to Firebase.',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                          const SizedBox(height: 12),
+                          FilledButton.icon(
+                            key: const Key('settings_crash_app_button'),
+                            style: FilledButton.styleFrom(
+                              backgroundColor: colorScheme.error,
+                              foregroundColor: colorScheme.onError,
+                            ),
+                            onPressed: () =>
+                                unawaited(_confirmAndTriggerNativeCrash()),
+                            icon: const Icon(
+                              Icons.warning_amber_rounded,
+                              size: 18,
+                            ),
+                            label: const Text('Crash App (Crashlytics Test)'),
+                          ),
+                          const SizedBox(height: 8),
+                          OutlinedButton.icon(
+                            key: const Key('settings_dart_fatal_test_button'),
+                            onPressed: () =>
+                                unawaited(_handleTriggerDartFatalError()),
+                            icon: const Icon(Icons.bolt_rounded, size: 18),
+                            label: const Text('Record Fatal Dart Test Error'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+
+                // 6. App Package Name & Version Footer (7 taps unlocks Dev Options)
+                const SizedBox(height: 16),
+                Material(
+                  color: Colors.transparent,
+                  child: InkWell(
+                    key: const Key('settings_app_version_footer'),
+                    onTap: _handleAppVersionTap,
+                    borderRadius: BorderRadius.circular(12),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                      child: Column(
+                        children: <Widget>[
+                          Text(
+                            widget.crashReportingService.packageName,
+                            textAlign: TextAlign.center,
+                            style: theme.textTheme.labelMedium?.copyWith(
+                              fontFamily: 'monospace',
+                              color: colorScheme.onSurfaceVariant,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            'Version ${widget.crashReportingService.appVersion}',
+                            textAlign: TextAlign.center,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                          if (_developerTapHint != null) ...<Widget>[
+                            const SizedBox(height: 4),
+                            Text(
+                              _developerTapHint!,
+                              textAlign: TextAlign.center,
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: colorScheme.primary,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
                     ),
                   ),
                 ),

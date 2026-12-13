@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:vinkit_app/models/vin_lookup_exception.dart';
 import 'package:vinkit_app/models/vin_lookup_state.dart';
 import 'package:vinkit_app/services/crash_reporting_service.dart';
+import 'package:vinkit_app/services/vin_history_service.dart';
 import 'package:vinkit_app/services/vin_lookup_service.dart';
 import 'package:vinkit_app/services/vin_validator.dart';
 
@@ -14,6 +15,7 @@ class VinLookupController extends ChangeNotifier {
     required this.service,
     this.validator = const VinValidator(),
     this.crashReportingService,
+    this.historyService,
   });
 
   /// Service used to fetch decoded vehicle data for a validated VIN.
@@ -24,6 +26,9 @@ class VinLookupController extends ChangeNotifier {
 
   /// Optional opt-in crash and diagnostic reporting service.
   final CrashReportingService? crashReportingService;
+
+  /// Optional search history service recording successful VIN lookups.
+  final VinHistoryService? historyService;
 
   VinLookupState _state = const VinLookupIdle();
   String? _lastVin;
@@ -74,6 +79,7 @@ class VinLookupController extends ChangeNotifier {
         return;
       }
       _state = VinLookupSuccess(result: result);
+      unawaited(historyService?.recordLookup(result));
       unawaited(
         crashReportingService?.logBreadcrumb(
           'VIN lookup succeeded ($redactedVin)',

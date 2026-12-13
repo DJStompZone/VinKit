@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:vinkit_app/screens/scanner_screen.dart';
 import 'package:vinkit_app/services/crash_reporting_service.dart';
 import 'package:vinkit_app/services/scanner_feedback_service.dart';
 import 'package:vinkit_app/services/stomp_zone_vin_service.dart';
+import 'package:vinkit_app/services/vin_history_service.dart';
 import 'package:vinkit_app/services/vin_lookup_controller.dart';
 import 'package:vinkit_app/services/vin_lookup_service.dart';
 import 'package:vinkit_app/services/vin_ocr_service.dart';
@@ -15,11 +18,16 @@ import 'package:vinkit_app/widgets/startup_splash_overlay.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final crashReportingService = CrashReportingService();
-  await crashReportingService.initialize();
+  final historyService = VinHistoryService();
+  await Future.wait<void>(<Future<void>>[
+    crashReportingService.initialize(),
+    historyService.load(),
+  ]);
 
   runApp(
     VinKitApp(
       crashReportingService: crashReportingService,
+      historyService: historyService,
     ),
   );
 }
@@ -35,6 +43,7 @@ class VinKitApp extends StatefulWidget {
     this.feedbackService = const PlatformScannerFeedbackService(),
     this.ocrService,
     this.crashReportingService,
+    this.historyService,
     this.initialThemeMode = ThemeMode.system,
     this.showStartupSplash = true,
   });
@@ -54,6 +63,9 @@ class VinKitApp extends StatefulWidget {
   /// Optional opt-in Crashlytics and diagnostic reporting service.
   final CrashReportingService? crashReportingService;
 
+  /// Optional persisted VIN search history service override.
+  final VinHistoryService? historyService;
+
   /// Initial Material theme mode.
   final ThemeMode initialThemeMode;
 
@@ -69,6 +81,8 @@ class _VinKitAppState extends State<VinKitApp> {
   late final bool _ownsService;
   late final CrashReportingService _crashReportingService;
   late final bool _ownsCrashReportingService;
+  late final VinHistoryService _historyService;
+  late final bool _ownsHistoryService;
   late final VinLookupController _vinController;
   late ThemeMode _themeMode;
   late bool _showSplash;
@@ -82,10 +96,16 @@ class _VinKitAppState extends State<VinKitApp> {
     _ownsCrashReportingService = widget.crashReportingService == null;
     _crashReportingService =
         widget.crashReportingService ?? CrashReportingService();
+    _ownsHistoryService = widget.historyService == null;
+    _historyService = widget.historyService ?? VinHistoryService();
+    if (!_historyService.isLoaded) {
+      unawaited(_historyService.load());
+    }
     _vinController = VinLookupController(
       service: _service,
       validator: widget.validator,
       crashReportingService: _crashReportingService,
+      historyService: _historyService,
     );
     _themeMode = widget.initialThemeMode;
     _showSplash = widget.showStartupSplash;
@@ -116,6 +136,9 @@ class _VinKitAppState extends State<VinKitApp> {
     if (_ownsCrashReportingService) {
       _crashReportingService.dispose();
     }
+    if (_ownsHistoryService) {
+      _historyService.dispose();
+    }
     super.dispose();
   }
 
@@ -139,6 +162,7 @@ class _VinKitAppState extends State<VinKitApp> {
             feedbackService: widget.feedbackService,
             ocrService: widget.ocrService,
             crashReportingService: _crashReportingService,
+            historyService: _historyService,
             deferCameraPermissionPrompt: _showSplash,
           ),
           if (_showSplash)

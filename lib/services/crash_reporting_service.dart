@@ -73,6 +73,26 @@ class FeedbackSubmissionResult {
   final bool copiedToClipboard;
 }
 
+/// Native application metadata and persisted developer gate state fetched from
+/// the host platform.
+class NativeAppInfo {
+  /// Creates a [NativeAppInfo].
+  const NativeAppInfo({
+    this.packageName,
+    this.appVersion,
+    this.developerOptionsEnabled,
+  });
+
+  /// Native application package identifier (e.g. `zone.stomp.vinkit`).
+  final String? packageName;
+
+  /// Formatted native version string (e.g. `1.0.5+4`).
+  final String? appVersion;
+
+  /// Persisted developer options unlock flag, if present.
+  final bool? developerOptionsEnabled;
+}
+
 /// Low-level abstraction over Firebase Core + Firebase Crashlytics so crash
 /// reporting behavior can be deterministically verified in unit/widget tests.
 abstract interface class CrashlyticsBackend {
@@ -81,6 +101,12 @@ abstract interface class CrashlyticsBackend {
 
   /// Initializes Firebase Core and returns the persisted Crashlytics opt-in state.
   Future<bool> initialize();
+
+  /// Loads native package metadata and persisted Developer Options state.
+  Future<NativeAppInfo?> loadAppInfo();
+
+  /// Persists the Developer Options unlock state on the host platform.
+  Future<void> setDeveloperOptionsEnabled(bool enabled);
 
   /// Enables or disables automatic Crashlytics data collection.
   Future<void> setCrashlyticsCollectionEnabled(bool enabled);
@@ -108,6 +134,9 @@ abstract interface class CrashlyticsBackend {
   /// Associates a custom key/value pair (`String`, `int`, `double`, or `bool`)
   /// with subsequent Crashlytics reports.
   Future<void> setCustomKey(String key, Object value);
+
+  /// Forces a native crash for verifying Firebase Crashlytics end-to-end.
+  void crash();
 }
 
 /// Production [CrashlyticsBackend] backed by `firebase_core` and
@@ -115,6 +144,10 @@ abstract interface class CrashlyticsBackend {
 class FirebaseCrashlyticsBackend implements CrashlyticsBackend {
   /// Creates a [FirebaseCrashlyticsBackend].
   const FirebaseCrashlyticsBackend();
+
+  static const MethodChannel _appInfoChannel = MethodChannel(
+    'zone.stomp.vinkit/app_info',
+  );
 
   @override
   bool get isSupported {
@@ -161,6 +194,64 @@ class FirebaseCrashlyticsBackend implements CrashlyticsBackend {
       return false;
     }
     return FirebaseCrashlytics.instance.isCrashlyticsCollectionEnabled;
+  }
+
+  @override
+  Future<NativeAppInfo?> loadAppInfo() async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+      return null;
+    }
+    try {
+      final raw = await _appInfoChannel
+          .invokeMethod<Map<Object?, Object?>>('getAppInfo')
+          .timeout(const Duration(milliseconds: 500));
+      if (raw == null) {
+        return null;
+      }
+      final pkg = raw['packageName'];
+      final packageName =
+          (pkg is String && pkg.trim().isNotEmpty) ? pkg.trim() : null;
+
+      final versionName = raw['versionName'];
+      final versionCode = raw['versionCode'];
+      String? appVersion;
+      if (versionName is String && versionName.trim().isNotEmpty) {
+        final codeStr = (versionCode is num && versionCode > 0)
+            ? '+${versionCode.toInt()}'
+            : '';
+        appVersion = '${versionName.trim()}$codeStr';
+      }
+
+      final devEnabled = raw['developerOptionsEnabled'];
+      return NativeAppInfo(
+        packageName: packageName,
+        appVersion: appVersion,
+        developerOptionsEnabled: devEnabled is bool ? devEnabled : null,
+      );
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> setDeveloperOptionsEnabled(bool enabled) async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+      return;
+    }
+    try {
+      await _appInfoChannel
+          .invokeMethod<bool>(
+            'setDeveloperOptionsEnabled',
+            <String, Object>{'enabled': enabled},
+          )
+          .timeout(const Duration(milliseconds: 500));
+    } catch (_) {
+      // Ignore persistence channel errors and keep in-memory state.
+    }
   }
 
   @override
@@ -229,6 +320,14 @@ class FirebaseCrashlyticsBackend implements CrashlyticsBackend {
     }
     await FirebaseCrashlytics.instance.setCustomKey(key, value);
   }
+
+  @override
+  void crash() {
+    if (!isSupported) {
+      return;
+    }
+    FirebaseCrashlytics.instance.crash();
+  }
 }
 
 /// Manages opt-in Firebase Crashlytics error reporting, privacy-preserving VIN
@@ -243,17 +342,29 @@ class CrashReportingService extends ChangeNotifier {
   CrashReportingService({
     CrashlyticsBackend? backend,
     bool initialOptIn = false,
+    bool initialDeveloperOptionsEnabled = false,
+    String? packageNameOverride,
+    String? appVersionOverride,
   })  : _backend = backend ?? const FirebaseCrashlyticsBackend(),
-        _isOptedIn = initialOptIn;
+        _isOptedIn = initialOptIn,
+        _developerOptionsEnabled = initialDeveloperOptionsEnabled,
+        _packageName = packageNameOverride ?? defaultPackageName,
+        _appVersion = appVersionOverride ?? defaultAppVersion;
 
-  /// Current VinKit application version string.
-  static const String appVersion = '1.0.3+2';
+  /// Fallback application package identifier used when native metadata is unavailable.
+  static const String defaultPackageName = 'zone.stomp.vinkit';
+
+  /// Fallback application version string used when native metadata is unavailable.
+  static const String defaultAppVersion = '1.0.5+4';
 
   static const int _maxBreadcrumbs = 25;
 
   final CrashlyticsBackend _backend;
   bool _isInitialized = false;
   bool _isOptedIn;
+  bool _developerOptionsEnabled;
+  String _packageName;
+  String _appVersion;
   final Map<String, Object> _customKeys = <String, Object>{};
   final List<String> _breadcrumbs = <String>[];
 
@@ -269,6 +380,15 @@ class CrashReportingService extends ChangeNotifier {
 
   /// Whether the user has opted in to automatic crash and error reporting.
   bool get isOptedIn => _isOptedIn;
+
+  /// Whether hidden Developer Options (e.g. test crash triggers) are unlocked.
+  bool get isDeveloperOptionsEnabled => _developerOptionsEnabled;
+
+  /// Resolved application package identifier (e.g. `zone.stomp.vinkit`).
+  String get packageName => _packageName;
+
+  /// Resolved application version string (e.g. `1.0.5+4`).
+  String get appVersion => _appVersion;
 
   /// Unmodifiable snapshot of active diagnostic custom keys.
   Map<String, Object> get customKeys => Map<String, Object>.unmodifiable(_customKeys);
@@ -295,10 +415,37 @@ class CrashReportingService extends ChangeNotifier {
     return '${cleaned.substring(0, visible)}${'*' * (cleaned.length - visible)}';
   }
 
+  /// Loads native package name, version, and persisted Developer Options state
+  /// via [_backend], falling back gracefully when unavailable.
+  Future<void> _loadNativeAppInfo() async {
+    try {
+      final info = await _backend.loadAppInfo();
+      if (info == null) {
+        return;
+      }
+      final pkg = info.packageName;
+      if (pkg != null && pkg.trim().isNotEmpty) {
+        _packageName = pkg.trim();
+      }
+      final version = info.appVersion;
+      if (version != null && version.trim().isNotEmpty) {
+        _appVersion = version.trim();
+      }
+      final devEnabled = info.developerOptionsEnabled;
+      if (devEnabled != null) {
+        _developerOptionsEnabled = devEnabled;
+      }
+    } catch (_) {
+      // Ignore metadata errors and retain defaults.
+    }
+  }
+
   /// Initializes Firebase Core, syncs the persisted opt-in preference, and
   /// optionally wires [FlutterError.onError] and [PlatformDispatcher.instance.onError].
   Future<void> initialize({bool installErrorHooks = true}) async {
-    _customKeys['app_version'] = appVersion;
+    await _loadNativeAppInfo();
+    _customKeys['package_name'] = _packageName;
+    _customKeys['app_version'] = _appVersion;
     _customKeys['platform'] = kIsWeb ? 'web' : defaultTargetPlatform.name;
 
     try {
@@ -482,6 +629,59 @@ class CrashReportingService extends ChangeNotifier {
     } catch (_) {}
   }
 
+  /// Unlocks or hides Developer Options and persists the state on Android.
+  Future<void> setDeveloperOptionsEnabled(bool enabled) async {
+    if (_developerOptionsEnabled == enabled) {
+      return;
+    }
+    _developerOptionsEnabled = enabled;
+    notifyListeners();
+    unawaited(
+      logBreadcrumb(
+        enabled ? 'Developer Options unlocked' : 'Developer Options hidden',
+      ),
+    );
+
+    try {
+      await _backend.setDeveloperOptionsEnabled(enabled);
+    } catch (_) {
+      // Retain in-memory toggle if persistence is unavailable.
+    }
+  }
+
+  /// Forces an immediate native crash via Firebase Crashlytics to verify
+  /// end-to-end crash collection and symbolication on Android/iOS/macOS.
+  void triggerNativeTestCrash() {
+    unawaited(logBreadcrumb('Developer triggered native test crash'));
+    if (_backend.isSupported) {
+      _backend.crash();
+      return;
+    }
+    throw StateError('VinKit developer test crash');
+  }
+
+  /// Records a fatal Dart exception through the active Crashlytics error
+  /// pipeline so developers can test Dart stack trace symbolication without
+  /// terminating the native process.
+  ///
+  /// Returns `true` if the fatal report was forwarded to Crashlytics (requires
+  /// Crashlytics opt-in to be enabled).
+  Future<bool> triggerFatalDartTestError() async {
+    await logBreadcrumb('Developer triggered fatal Dart test error');
+    final testError = StateError('VinKit developer test fatal Dart error');
+    final stack = StackTrace.current;
+    if (_isOptedIn && _isInitialized && _backend.isSupported) {
+      await _backend.recordError(
+        testError,
+        stack,
+        reason: 'Developer test fatal Dart error',
+        fatal: true,
+      );
+      return true;
+    }
+    return false;
+  }
+
   /// Builds a human-readable diagnostic summary of the current app and scanner
   /// state suitable for bug reports and clipboard sharing.
   String buildDiagnosticSummary({
@@ -492,7 +692,8 @@ class CrashReportingService extends ChangeNotifier {
   }) {
     final buffer = StringBuffer()
       ..writeln('=== VinKit Diagnostic Report ===')
-      ..writeln('App Version: $appVersion')
+      ..writeln('Package: $_packageName')
+      ..writeln('App Version: $_appVersion')
       ..writeln('Platform: ${kIsWeb ? 'web' : defaultTargetPlatform.name}')
       ..writeln('Timestamp: ${DateTime.now().toUtc().toIso8601String()}')
       ..writeln(
@@ -508,7 +709,9 @@ class CrashReportingService extends ChangeNotifier {
 
     final mergedKeys = <String, String>{
       for (final entry in _customKeys.entries)
-        if (entry.key != 'app_version' && entry.key != 'platform')
+        if (entry.key != 'package_name' &&
+            entry.key != 'app_version' &&
+            entry.key != 'platform')
           entry.key: entry.value.toString(),
       ...?extraDiagnostics,
     };

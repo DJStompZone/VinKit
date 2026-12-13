@@ -1,5 +1,7 @@
 package zone.stomp.vinkit
 
+import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
@@ -29,6 +31,9 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val FEEDBACK_CHANNEL = "zone.stomp.vinkit/scanner_feedback"
         private const val OCR_PREP_CHANNEL = "zone.stomp.vinkit/ocr_image_prep"
+        private const val APP_INFO_CHANNEL = "zone.stomp.vinkit/app_info"
+        private const val PREFS_NAME = "zone.stomp.vinkit.prefs"
+        private const val KEY_DEV_OPTIONS_ENABLED = "developer_options_enabled"
         private const val SAMPLE_RATE_HZ = 44100
         private const val BEEP_FREQUENCY_HZ = 3400.0
         private const val BEEP_DURATION_MS = 260
@@ -165,6 +170,64 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            APP_INFO_CHANNEL,
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "getAppInfo" -> {
+                    val info = readAppInfo()
+                    result.success(info)
+                }
+
+                "setDeveloperOptionsEnabled" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit()
+                        .putBoolean(KEY_DEV_OPTIONS_ENABLED, enabled)
+                        .apply()
+                    result.success(enabled)
+                }
+
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    private fun readAppInfo(): Map<String, Any> {
+        val pkgName = applicationContext.packageName
+        val packageInfo = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(
+                    pkgName,
+                    PackageManager.PackageInfoFlags.of(0),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(pkgName, 0)
+            }
+        }.getOrNull()
+
+        val versionName = packageInfo?.versionName ?: ""
+        val versionCode = packageInfo?.let { info ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                info.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                info.versionCode.toLong()
+            }
+        } ?: 0L
+
+        val devEnabled = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_DEV_OPTIONS_ENABLED, false)
+
+        return mapOf(
+            "packageName" to pkgName,
+            "versionName" to versionName,
+            "versionCode" to versionCode,
+            "developerOptionsEnabled" to devEnabled,
+        )
     }
 
     private fun clearTempImageCache(): Int {
