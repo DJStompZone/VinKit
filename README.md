@@ -16,6 +16,7 @@ A multiplatform (Android, iOS, Web, and Windows Desktop) Flutter application for
   - Designed for vehicles where the VIN is printed in plaintext on the windshield or door jamb without a barcode. Includes tap-to-focus, zoom presets/slider, flashlight toggle, and one-tap **Edit** prefill into manual entry if glare causes a partial read.
 - **Instant Scan Lock & Confirmation Beep:** The instant a valid 17-character VIN is detected (via barcode or OCR), VinKit plays a crisp 3.4 kHz square-wave scanner beep + haptic pulse, stops the scanner immediately, and opens the full-screen Vehicle Spec Sheet.
 - **High-Density Full-Screen Vehicle Spec Sheet:** Queries `https://vin.stomp.zone/api/v1/vin/{VIN}` via `dio` and immediately displays Year, Make, Model, Trim, Engine, VIN, Recommended Oil viscosity/capacity, Filters, and Wiper Blade sizes/connectors above the fold, followed by Battery specs, all oil options, fluid services with copyable product codes, powertrain/catalog match details, and one-tap **Copy All Specs**.
+- **Persisted VIN Search History:** Automatically records decoded VIN searches locally across Android, iOS, macOS, Windows, Linux, and Web (deduplicated, newest-first, up to 50 vehicles) with vehicle title, engine, oil summary, and timestamp. Tap the **History** button in the top bar to browse, filter, remove individual entries, or immediately reopen any previous vehicle's spec sheet—and clear all saved history from **Settings & Diagnostics → Clear VIN History**.
 - **Web & Desktop Support:** Web runs live camera scanning with Web Audio API beep feedback; Windows/Linux desktop uses `DesktopVinEntryView` with full keyboard, clipboard, and USB barcode scanner support (including `Normal`/`Strict` strictness).
 - **Branded Sunset Theme & Animated Splash:** Custom VinKit app icons across Android (adaptive + monochrome + Android 12+ splash), iOS, Web, and Windows, paired with a sunset amber-to-magenta Material 3 palette and an animated VIN scanline startup splash.
 
@@ -32,6 +33,7 @@ lib/
 │   ├── vehicle_part.dart             # Categorized replacement part fitment model
 │   ├── vehicle_service_item.dart     # Fluid and maintenance service item model
 │   ├── vf_match.dart                 # Product Finder engine match metadata model
+│   ├── vin_history_entry.dart        # Persisted VIN search history entry model
 │   ├── vin_lookup_exception.dart     # Classified lookup error categories and exception
 │   ├── vin_lookup_result.dart        # Aggregated API response model
 │   └── vin_lookup_state.dart         # Sealed idle/loading/success/failure states
@@ -42,6 +44,8 @@ lib/
 │   ├── ocr_image_preprocessor.dart   # Native ROI crop & gamma preprocessing + preview LUT matrix
 │   ├── scanner_feedback_service.dart # Native/Web 3.4 kHz scanner beep & haptic feedback service
 │   ├── stomp_zone_vin_service.dart   # Dio-backed vin.stomp.zone API service
+│   ├── vin_history_service.dart      # Persisted VIN search history repository & ChangeNotifier
+│   ├── vin_history_storage.dart      # Cross-platform history persistence interface (IO file & Web localStorage)
 │   ├── vin_lookup_controller.dart    # ChangeNotifier coordinating validation & lookups
 │   ├── vin_lookup_service.dart       # Abstract interface for swapping VIN backends
 │   ├── vin_ocr_service.dart          # Cross-platform on-device OCR interface & row grouping
@@ -57,7 +61,9 @@ lib/
     ├── ocr_camera_view.dart          # Live camera capture view with Exposure/Gamma & PaddleOCR v5
     ├── scanner_controls.dart         # Zoom, torch, collapsible EV/Gamma lighting, OCR/manual triggers
     ├── scanner_overlay.dart          # CustomPainter horizontal cutout mask, gradient scanline & banner
-    └── startup_splash_overlay.dart   # Animated branded VIN scanline startup splash overlay
+    ├── settings_sheet.dart           # Privacy/Crashlytics, preferences, cache/history reset & bug report sheet
+    ├── startup_splash_overlay.dart   # Animated branded VIN scanline startup splash overlay
+    └── vin_history_sheet.dart        # Filterable Recent VIN Searches modal sheet for quick recall
 ```
 
 ## Swapping the VIN Backend
