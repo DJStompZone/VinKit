@@ -1,5 +1,6 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:vinkit_app/services/plate_validator.dart';
 import 'package:vinkit_app/services/vin_validator.dart';
 import 'package:vinkit_app/theme/app_theme.dart';
 
@@ -17,6 +18,10 @@ class DesktopVinEntryView extends StatefulWidget {
     required this.onSubmitVin,
     required this.themeMode,
     required this.onCycleThemeMode,
+    this.plateValidator = const PlateValidator(),
+    this.onSubmitPlate,
+    this.selectedPlateState = UsStates.defaultStateCode,
+    this.onPlateStateChanged,
     this.strictness = VinScanStrictness.normal,
     this.onStrictnessChanged,
     this.onOpenHistory,
@@ -29,6 +34,18 @@ class DesktopVinEntryView extends StatefulWidget {
 
   /// Invoked with a validated 17-character VIN when submitted.
   final ValueChanged<String> onSubmitVin;
+
+  /// Validator used to normalize and validate license plate entries.
+  final PlateValidator plateValidator;
+
+  /// Optional callback invoked with a validated plate and US state code.
+  final void Function(String plate, String state)? onSubmitPlate;
+
+  /// Currently selected two-letter US state code for plate lookups.
+  final String selectedPlateState;
+
+  /// Optional callback invoked when the user changes the plate state dropdown.
+  final ValueChanged<String>? onPlateStateChanged;
 
   /// Active application theme mode shown in the top bar toggle.
   final ThemeMode themeMode;
@@ -55,14 +72,34 @@ class DesktopVinEntryView extends StatefulWidget {
   State<DesktopVinEntryView> createState() => _DesktopVinEntryViewState();
 }
 
+enum _DesktopLookupTab { vin, plate }
+
 class _DesktopVinEntryViewState extends State<DesktopVinEntryView> {
   final TextEditingController _controller = TextEditingController();
+  final TextEditingController _plateController = TextEditingController();
   final FocusNode _focusNode = FocusNode();
+  final FocusNode _plateFocusNode = FocusNode();
+  _DesktopLookupTab _activeTab = _DesktopLookupTab.vin;
+  late String _plateState;
 
   @override
   void initState() {
     super.initState();
+    _plateState =
+        UsStates.normalizeCode(widget.selectedPlateState) ??
+        UsStates.defaultStateCode;
     _controller.addListener(_onTextChanged);
+    _plateController.addListener(_onTextChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant DesktopVinEntryView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.selectedPlateState != widget.selectedPlateState) {
+      _plateState =
+          UsStates.normalizeCode(widget.selectedPlateState) ??
+          UsStates.defaultStateCode;
+    }
   }
 
   void _onTextChanged() {
@@ -109,6 +146,36 @@ class _DesktopVinEntryViewState extends State<DesktopVinEntryView> {
     _focusNode.requestFocus();
   }
 
+  Future<void> _pastePlateFromClipboard() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final raw = data?.text;
+    if (!mounted || raw == null || raw.trim().isEmpty) {
+      return;
+    }
+    final normalized = widget.plateValidator.normalizePlate(raw);
+    _plateController.value = TextEditingValue(
+      text: normalized,
+      selection: TextSelection.collapsed(offset: normalized.length),
+    );
+  }
+
+  void _submitPlate() {
+    final callback = widget.onSubmitPlate;
+    if (callback == null) {
+      return;
+    }
+    final validation = widget.plateValidator.validate(
+      rawPlate: _plateController.text,
+      rawState: _plateState,
+    );
+    if (!validation.isValid) {
+      return;
+    }
+    _plateController.clear();
+    callback(validation.normalizedPlate, validation.normalizedState);
+    _plateFocusNode.requestFocus();
+  }
+
   IconData _themeIconFor(ThemeMode mode) {
     return switch (mode) {
       ThemeMode.light => Icons.light_mode_rounded,
@@ -130,7 +197,11 @@ class _DesktopVinEntryViewState extends State<DesktopVinEntryView> {
     _controller
       ..removeListener(_onTextChanged)
       ..dispose();
+    _plateController
+      ..removeListener(_onTextChanged)
+      ..dispose();
     _focusNode.dispose();
+    _plateFocusNode.dispose();
     super.dispose();
   }
 
@@ -143,6 +214,17 @@ class _DesktopVinEntryViewState extends State<DesktopVinEntryView> {
     final normalized = validVin ?? widget.validator.normalizeManualInput(rawText);
     final validation = widget.validator.validate(normalized);
     final showValidationError = rawText.trim().isNotEmpty && validVin == null;
+
+    final rawPlateText = _plateController.text;
+    final normalizedPlate = widget.plateValidator.normalizePlate(rawPlateText);
+    final plateValidation = widget.plateValidator.validate(
+      rawPlate: normalizedPlate,
+      rawState: _plateState,
+    );
+    final showPlateError =
+        rawPlateText.trim().isNotEmpty && !plateValidation.isValid;
+    final supportsPlate = widget.onSubmitPlate != null;
+    final isPlateTab = supportsPlate && _activeTab == _DesktopLookupTab.plate;
 
     return Scaffold(
       appBar: AppBar(
@@ -257,14 +339,18 @@ class _DesktopVinEntryViewState extends State<DesktopVinEntryView> {
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: <Widget>[
                                   Text(
-                                    'VIN Spec Lookup',
+                                    isPlateTab
+                                        ? 'License Plate Lookup'
+                                        : 'VIN Spec Lookup',
                                     style: theme.textTheme.titleLarge?.copyWith(
                                       fontWeight: FontWeight.w800,
                                     ),
                                   ),
                                   const SizedBox(height: 2),
                                   Text(
-                                    'Type, paste, or scan with a USB barcode scanner',
+                                    isPlateTab
+                                        ? 'Look up vehicle specs, engine oil, and fluids by US plate'
+                                        : 'Type, paste, or scan with a USB barcode scanner',
                                     style: theme.textTheme.bodySmall?.copyWith(
                                       color: colorScheme.onSurfaceVariant,
                                     ),
@@ -274,7 +360,33 @@ class _DesktopVinEntryViewState extends State<DesktopVinEntryView> {
                             ),
                           ],
                         ),
-                    if (widget.onStrictnessChanged != null) ...<Widget>[
+                    if (supportsPlate) ...<Widget>[
+                      const SizedBox(height: 16),
+                      SegmentedButton<_DesktopLookupTab>(
+                        key: const Key('desktop_lookup_mode_toggle'),
+                        showSelectedIcon: false,
+                        segments: const <ButtonSegment<_DesktopLookupTab>>[
+                          ButtonSegment<_DesktopLookupTab>(
+                            value: _DesktopLookupTab.vin,
+                            label: Text('VIN'),
+                            icon: Icon(Icons.qr_code_scanner_rounded, size: 16),
+                          ),
+                          ButtonSegment<_DesktopLookupTab>(
+                            value: _DesktopLookupTab.plate,
+                            label: Text('License Plate'),
+                            icon: Icon(Icons.directions_car_outlined, size: 16),
+                          ),
+                        ],
+                        selected: <_DesktopLookupTab>{_activeTab},
+                        onSelectionChanged: (selection) {
+                          if (selection.isNotEmpty) {
+                            setState(() => _activeTab = selection.first);
+                          }
+                        },
+                      ),
+                    ],
+                    if (!isPlateTab &&
+                        widget.onStrictnessChanged != null) ...<Widget>[
                       const SizedBox(height: 16),
                       Wrap(
                         alignment: WrapAlignment.spaceBetween,
@@ -314,78 +426,153 @@ class _DesktopVinEntryViewState extends State<DesktopVinEntryView> {
                       ),
                     ],
                     const SizedBox(height: 20),
-                    TextField(
-                      controller: _controller,
-                      focusNode: _focusNode,
-                      autofocus: true,
-                      textCapitalization: TextCapitalization.characters,
-                      textInputAction: TextInputAction.search,
-                      autocorrect: false,
-                      enableSuggestions: false,
-                      style: theme.textTheme.titleMedium?.copyWith(
-                        fontFamily: 'monospace',
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 1.4,
-                      ),
-                      decoration: InputDecoration(
-                        labelText: '17-Character VIN',
-                        hintText: '1FM5K8GCXNGA77516',
-                        errorText: showValidationError
-                            ? validation.errorMessage
-                            : null,
-                        errorMaxLines: 2,
-                        suffixIcon: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            if (rawText.isNotEmpty)
-                              IconButton(
-                                tooltip: 'Clear VIN',
-                                onPressed: _controller.clear,
-                                icon: const Icon(Icons.close_rounded),
+                    if (isPlateTab) ...<Widget>[
+                      DropdownButtonFormField<String>(
+                        key: const Key('desktop_plate_state_dropdown'),
+                        initialValue: _plateState,
+                        isExpanded: true,
+                        decoration: const InputDecoration(
+                          labelText: 'State',
+                          prefixIcon: Icon(Icons.flag_outlined),
+                        ),
+                        items: UsStates.byCode.entries
+                            .map(
+                              (entry) => DropdownMenuItem<String>(
+                                value: entry.key,
+                                child: Text('${entry.value} (${entry.key})'),
                               ),
-                            IconButton(
-                              tooltip: 'Paste from clipboard',
-                              onPressed: _pasteFromClipboard,
-                              icon: const Icon(Icons.content_paste_rounded),
-                            ),
-                          ],
-                        ),
+                            )
+                            .toList(growable: false),
+                        onChanged: (value) {
+                          if (value != null) {
+                            setState(() => _plateState = value);
+                            widget.onPlateStateChanged?.call(value);
+                          }
+                        },
                       ),
-                      onSubmitted: (_) => _submit(),
-                    ),
-                    const SizedBox(height: 8),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: <Widget>[
-                        Text(
-                          validVin != null
-                              ? 'Valid 17-character VIN ready'
-                              : 'Alphanumeric (no I, O, Q)',
-                          style: theme.textTheme.labelMedium?.copyWith(
-                            color: validVin != null
-                                ? colorScheme.primary
-                                : colorScheme.onSurfaceVariant,
-                            fontWeight: FontWeight.w600,
+                      const SizedBox(height: 12),
+                      TextField(
+                        key: const Key('desktop_plate_number_field'),
+                        controller: _plateController,
+                        focusNode: _plateFocusNode,
+                        textCapitalization: TextCapitalization.characters,
+                        textInputAction: TextInputAction.search,
+                        autocorrect: false,
+                        enableSuggestions: false,
+                        maxLength: PlateValidator.maxPlateLength,
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          fontFamily: 'monospace',
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 1.8,
+                        ),
+                        decoration: InputDecoration(
+                          labelText: 'License Plate Number',
+                          hintText: 'ABC123',
+                          counterText: '',
+                          errorText: showPlateError
+                              ? plateValidation.errorMessage
+                              : null,
+                          suffixIcon: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              if (rawPlateText.isNotEmpty)
+                                IconButton(
+                                  tooltip: 'Clear plate',
+                                  onPressed: _plateController.clear,
+                                  icon: const Icon(Icons.close_rounded),
+                                ),
+                              IconButton(
+                                tooltip: 'Paste from clipboard',
+                                onPressed: _pastePlateFromClipboard,
+                                icon: const Icon(Icons.content_paste_rounded),
+                              ),
+                            ],
                           ),
                         ),
-                        Text(
-                          '${normalized.length} / ${VinValidator.vinLength}',
-                          style: theme.textTheme.labelMedium?.copyWith(
-                            fontFamily: 'monospace',
-                            fontWeight: FontWeight.w700,
-                            color: validVin != null
-                                ? colorScheme.primary
-                                : colorScheme.onSurfaceVariant,
+                        onSubmitted: (_) => _submitPlate(),
+                      ),
+                      const SizedBox(height: 18),
+                      FilledButton.icon(
+                        key: const Key('desktop_plate_submit_button'),
+                        onPressed:
+                            plateValidation.isValid ? _submitPlate : null,
+                        icon: const Icon(Icons.search_rounded),
+                        label: const Text('Look Up Plate Specs'),
+                      ),
+                    ] else ...<Widget>[
+                      TextField(
+                        controller: _controller,
+                        focusNode: _focusNode,
+                        autofocus: true,
+                        textCapitalization: TextCapitalization.characters,
+                        textInputAction: TextInputAction.search,
+                        autocorrect: false,
+                        enableSuggestions: false,
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          fontFamily: 'monospace',
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 1.4,
+                        ),
+                        decoration: InputDecoration(
+                          labelText: '17-Character VIN',
+                          hintText: '1FM5K8GCXNGA77516',
+                          errorText: showValidationError
+                              ? validation.errorMessage
+                              : null,
+                          errorMaxLines: 2,
+                          suffixIcon: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              if (rawText.isNotEmpty)
+                                IconButton(
+                                  tooltip: 'Clear VIN',
+                                  onPressed: _controller.clear,
+                                  icon: const Icon(Icons.close_rounded),
+                                ),
+                              IconButton(
+                                tooltip: 'Paste from clipboard',
+                                onPressed: _pasteFromClipboard,
+                                icon: const Icon(Icons.content_paste_rounded),
+                              ),
+                            ],
                           ),
                         ),
-                      ],
-                    ),
-                    const SizedBox(height: 18),
-                    FilledButton.icon(
-                      onPressed: validVin != null ? _submit : null,
-                      icon: const Icon(Icons.search_rounded),
-                      label: const Text('Look Up Vehicle Specs'),
-                    ),
+                        onSubmitted: (_) => _submit(),
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: <Widget>[
+                          Text(
+                            validVin != null
+                                ? 'Valid 17-character VIN ready'
+                                : 'Alphanumeric (no I, O, Q)',
+                            style: theme.textTheme.labelMedium?.copyWith(
+                              color: validVin != null
+                                  ? colorScheme.primary
+                                  : colorScheme.onSurfaceVariant,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          Text(
+                            '${normalized.length} / ${VinValidator.vinLength}',
+                            style: theme.textTheme.labelMedium?.copyWith(
+                              fontFamily: 'monospace',
+                              fontWeight: FontWeight.w700,
+                              color: validVin != null
+                                  ? colorScheme.primary
+                                  : colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 18),
+                      FilledButton.icon(
+                        onPressed: validVin != null ? _submit : null,
+                        icon: const Icon(Icons.search_rounded),
+                        label: const Text('Look Up Vehicle Specs'),
+                      ),
+                    ],
                     const SizedBox(height: 14),
                     DecoratedBox(
                       decoration: BoxDecoration(

@@ -71,14 +71,14 @@ class VinHistoryService extends ChangeNotifier {
                 (key, value) => MapEntry(key.toString(), value),
               );
               final entry = VinHistoryEntry.fromJson(map);
-              if (entry.vin.isNotEmpty && seenVins.add(entry.vin)) {
+              if (entry.storageKey.isNotEmpty && seenVins.add(entry.storageKey)) {
                 parsed.add(entry);
               }
             }
           }
           parsed.sort((a, b) => b.searchedAt.compareTo(a.searchedAt));
           for (final existing in _entries) {
-            if (seenVins.add(existing.vin)) {
+            if (seenVins.add(existing.storageKey)) {
               parsed.add(existing);
             }
           }
@@ -108,19 +108,22 @@ class VinHistoryService extends ChangeNotifier {
 
   /// Inserts or promotes [entry] to the front of search history and persists it.
   Future<void> recordEntry(VinHistoryEntry entry) async {
-    if (_disposed || entry.vin.trim().isEmpty) {
+    if (_disposed || entry.storageKey.isEmpty) {
       return;
     }
-    final normalizedVin = entry.vin.trim().toUpperCase();
     final normalizedEntry = VinHistoryEntry(
-      vin: normalizedVin,
+      vin: entry.vin.trim().toUpperCase(),
+      plate: entry.plate?.trim().toUpperCase(),
+      plateState: entry.plateState?.trim().toUpperCase(),
       searchedAt: entry.searchedAt.toUtc(),
       vehicleTitle: entry.vehicleTitle,
       engine: entry.engine,
       primaryOilSummary: entry.primaryOilSummary,
     );
 
-    _entries.removeWhere((existing) => existing.vin == normalizedVin);
+    _entries.removeWhere(
+      (existing) => existing.storageKey == normalizedEntry.storageKey,
+    );
     _entries.insert(0, normalizedEntry);
     if (_entries.length > maxEntries) {
       _entries.removeRange(maxEntries, _entries.length);
@@ -130,14 +133,18 @@ class VinHistoryService extends ChangeNotifier {
     await _persist();
   }
 
-  /// Removes a single saved entry matching [vin] from history and persists.
-  Future<bool> removeEntry(String vin) async {
+  /// Removes a single saved entry matching [identifier] (either a VIN or a
+  /// canonical [VinHistoryEntry.storageKey]) from history and persists.
+  Future<bool> removeEntry(String identifier) async {
     if (_disposed) {
       return false;
     }
-    final normalizedVin = vin.trim().toUpperCase();
+    final normalizedKey = identifier.trim().toUpperCase();
     final beforeCount = _entries.length;
-    _entries.removeWhere((entry) => entry.vin == normalizedVin);
+    _entries.removeWhere(
+      (entry) =>
+          entry.storageKey == normalizedKey || entry.vin == normalizedKey,
+    );
     if (_entries.length == beforeCount) {
       return false;
     }

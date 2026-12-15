@@ -10,10 +10,13 @@ A multiplatform (Android, iOS, Web, and Windows Desktop) Flutter application for
 - **Scan Strictness Selector (`Normal` / `Strict`):**
   - **Normal (default):** Recognizes a wider range of real-world automotive barcodes—including manufacturer suffix/prefix characters (such as Hyundai Elantra's 18-character barcode with an appended `A`) and embedded VINs inside multi-field 2D stickers—ranking candidates with ISO 3779 check-digit and structural scoring. In OCR mode, also normalizes forbidden VIN letters (`I`/`l`/`|` → `1`, `O`/`Q` → `0`) and performs check-digit-verified single-character repair on ambiguous glyphs.
   - **Strict:** Enforces exact 17-character VIN matching (stripping only whitespace/hyphens, Code 39 `*` sentinels, and legacy 18-character leading `I`) with no fuzzy substitutions. If a barcode fails Strict mode due to extra characters, VinKit offers a one-tap **Use Normal** shortcut right in the scanner banner.
-- **On-Device Plaintext VIN OCR Mode (`Barcode` / `OCR`):**
+- **On-Device Plaintext VIN OCR Mode (`Barcode` / `OCR` / `Plate`):**
   - Powered by `mobile_ocr` using **ONNX Runtime Mobile (PaddleOCR v5)** on Android (models ~20 MB downloaded once on first use and cached locally with SHA-256 verification) and **Apple Vision** on iOS.
   - Includes native viewfinder ROI cropping & resolution capping (`zone.stomp.vinkit/ocr_image_prep`) so cluttered scenes never exhaust memory, plus collapsible **Exposure (EV) & Gamma** controls (`Auto`, `Glare`, `Dark` presets + fine sliders with live gamma preview) for harsh windshield glare or shadowed door jambs.
   - Designed for vehicles where the VIN is printed in plaintext on the windshield or door jamb without a barcode. Includes tap-to-focus, zoom presets/slider, flashlight toggle, and one-tap **Edit** prefill into manual entry if glare causes a partial read.
+- **US License Plate Scanning & Lookup (`plate.stomp.zone`):**
+  - Switch the top HUD to **Plate** mode on mobile (or the **License Plate** tab on desktop) to scan US license plates via on-device OCR with multi-frame consensus locking and automatic US state detection, or enter a plate number and state manually.
+  - Authenticates against `https://plate.stomp.zone` using short-lived HMAC-SHA256 Bearer tokens (`timestamp.signature`, configurable via `--dart-define=PLATE_API_KEY=...`) and adapts the response directly into VinKit's Vehicle Spec Sheet (vehicle identity, engine oil viscosity/capacity, alternate oil options, and transmission/differential/coolant/brake/A/C fluid capacities & intervals) without requiring changes to the VIN backend.
 - **Instant Scan Lock & Confirmation Beep:** The instant a valid 17-character VIN is detected (via barcode or OCR), VinKit plays a crisp 3.4 kHz square-wave scanner beep + haptic pulse, stops the scanner immediately, and opens the full-screen Vehicle Spec Sheet.
 - **High-Density Full-Screen Vehicle Spec Sheet:** Queries `https://vin.stomp.zone/api/v1/vin/{VIN}` via `dio` and immediately displays Year, Make, Model, Trim, Engine, VIN, Recommended Oil viscosity/capacity, Filters, and Wiper Blade sizes/connectors above the fold, followed by Battery specs, all oil options, fluid services with copyable product codes, powertrain/catalog match details, and one-tap **Copy All Specs**.
 - **Persisted VIN Search History:** Automatically records decoded VIN searches locally across Android, iOS, macOS, Windows, Linux, and Web (deduplicated, newest-first, up to 50 vehicles) with vehicle title, engine, oil summary, and timestamp. Tap the **History** button in the top bar to browse, filter, remove individual entries, or immediately reopen any previous vehicle's spec sheet—and clear all saved history from **Settings & Diagnostics → Clear VIN History**.
@@ -42,7 +45,10 @@ lib/
 │   └── vehicle_result_screen.dart    # Full-screen high-density vehicle spec sheet
 ├── services/
 │   ├── ocr_image_preprocessor.dart   # Native ROI crop & gamma preprocessing + preview LUT matrix
+│   ├── plate_lookup_service.dart     # Abstract interface for license plate lookup backends
+│   ├── plate_validator.dart          # US states directory, plate OCR scoring, state detection & frame consensus
 │   ├── scanner_feedback_service.dart # Native/Web 3.4 kHz scanner beep & haptic feedback service
+│   ├── stomp_zone_plate_service.dart # HMAC-authenticated plate.stomp.zone API service & result adapter
 │   ├── stomp_zone_vin_service.dart   # Dio-backed vin.stomp.zone API service
 │   ├── vin_history_service.dart      # Persisted VIN search history repository & ChangeNotifier
 │   ├── vin_history_storage.dart      # Cross-platform history persistence interface (IO file & Web localStorage)
@@ -56,7 +62,8 @@ lib/
 │   └── app_theme.dart                # Sunset amber-coral-magenta Material 3 light & dark themes
 └── widgets/
     ├── camera_permission_view.dart   # Camera denial/error UI with Settings shortcut
-    ├── desktop_vin_entry_view.dart   # Windows/Linux desktop keyboard & USB scanner view
+    ├── desktop_vin_entry_view.dart   # Windows/Linux desktop VIN & License Plate keyboard/USB scanner view
+    ├── manual_plate_sheet.dart       # Manual US license plate & state selection modal sheet
     ├── manual_vin_sheet.dart         # Manual VIN entry & clipboard paste modal sheet
     ├── ocr_camera_view.dart          # Live camera capture view with Exposure/Gamma & PaddleOCR v5
     ├── scanner_controls.dart         # Zoom, torch, collapsible EV/Gamma lighting, OCR/manual triggers

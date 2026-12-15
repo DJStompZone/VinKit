@@ -11,6 +11,8 @@ class VinLookupResult {
   /// Creates an immutable [VinLookupResult] instance.
   const VinLookupResult({
     required this.vin,
+    this.plate,
+    this.plateState,
     required this.vehicle,
     this.matchedPartsVehicle,
     required this.partsByCategory,
@@ -91,8 +93,27 @@ class VinLookupResult {
     'fuel_filter',
   ];
 
-  /// Normalized 17-character VIN for this result.
+  /// Normalized 17-character VIN for this result, or empty for plate lookups.
   final String vin;
+
+  /// Normalized license plate number when resolved via plate lookup.
+  final String? plate;
+
+  /// Two-letter US state code when resolved via plate lookup.
+  final String? plateState;
+
+  /// Whether this result originated from a license plate lookup rather than VIN.
+  bool get isPlateLookup => plate != null && plate!.trim().isNotEmpty;
+
+  /// Primary display identifier (`MO • ABC123` for plates, or 17-char VIN).
+  String get displayIdentifier {
+    if (isPlateLookup) {
+      final stateCode = plateState?.trim().toUpperCase() ?? '';
+      final plateNum = plate!.trim().toUpperCase();
+      return stateCode.isNotEmpty ? '$stateCode • $plateNum' : plateNum;
+    }
+    return vin;
+  }
 
   /// Core decoded vehicle attributes.
   final VehicleInfo vehicle;
@@ -287,7 +308,9 @@ class VinLookupResult {
       ..writeln(
         vehicle.engine.isNotEmpty ? 'Engine: ${vehicle.engine}' : 'Engine: N/A',
       )
-      ..writeln('VIN: $vin');
+      ..writeln(
+        isPlateLookup ? 'Plate: $displayIdentifier' : 'VIN: $vin',
+      );
 
     if (oilViscosities.isNotEmpty || oilCapacities.isNotEmpty) {
       final oilParts = <String>[
