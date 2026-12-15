@@ -225,9 +225,11 @@ class _VinHistorySheetState extends State<VinHistorySheet> {
                             timestampLabel: _formatRelativeTimestamp(
                               entry.searchedAt,
                             ),
-                            onTap: () => Navigator.of(context).pop(entry.vin),
+                            onTap: () => Navigator.of(context).pop(entry),
                             onRemove: () => unawaited(
-                              widget.historyService.removeEntry(entry.vin),
+                              widget.historyService.removeEntry(
+                                entry.storageKey,
+                              ),
                             ),
                           );
                         },
@@ -319,8 +321,9 @@ class _VinHistoryTile extends StatelessWidget {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
 
+    final entryKeyId = entry.isPlateEntry ? entry.storageKey : entry.vin;
     return Card(
-      key: Key('history_entry_${entry.vin}'),
+      key: Key('history_entry_$entryKeyId'),
       margin: EdgeInsets.zero,
       clipBehavior: Clip.antiAlias,
       child: InkWell(
@@ -373,14 +376,44 @@ class _VinHistoryTile extends StatelessWidget {
                       ],
                     ),
                     const SizedBox(height: 3),
-                    Text(
-                      entry.vin,
-                      style: theme.textTheme.bodyMedium?.copyWith(
-                        fontFamily: 'monospace',
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 1.0,
-                        color: colorScheme.primary,
-                      ),
+                    Row(
+                      children: <Widget>[
+                        if (entry.isPlateEntry) ...<Widget>[
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 1.5,
+                            ),
+                            decoration: BoxDecoration(
+                              color: colorScheme.secondaryContainer,
+                              borderRadius: BorderRadius.circular(5),
+                            ),
+                            child: Text(
+                              'PLATE',
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: colorScheme.onSecondaryContainer,
+                                fontWeight: FontWeight.w800,
+                                fontSize: 10,
+                                letterSpacing: 0.6,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                        ],
+                        Expanded(
+                          child: Text(
+                            entry.displayIdentifier,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              fontFamily: 'monospace',
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 1.0,
+                              color: colorScheme.primary,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                     if (entry.engine.isNotEmpty ||
                         entry.primaryOilSummary.isNotEmpty) ...<Widget>[
@@ -406,7 +439,7 @@ class _VinHistoryTile extends StatelessWidget {
                 ),
               ),
               IconButton(
-                key: Key('history_remove_${entry.vin}'),
+                key: Key('history_remove_$entryKeyId'),
                 onPressed: onRemove,
                 tooltip: 'Remove from history',
                 visualDensity: VisualDensity.compact,

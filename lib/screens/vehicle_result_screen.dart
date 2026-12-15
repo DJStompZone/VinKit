@@ -363,11 +363,19 @@ class _VehicleSpecBody extends StatelessWidget {
             const SizedBox(height: 8),
 
             // 3. Filters Spec Table (Oil, Engine Air, Cabin Air, Fuel)
-            _FiltersSpecCard(result: result),
-            const SizedBox(height: 8),
+            if (!result.isPlateLookup ||
+                result.orderedFilterCategories.isNotEmpty) ...<Widget>[
+              _FiltersSpecCard(result: result),
+              const SizedBox(height: 8),
+            ],
 
             // 4. Wiper Blades Spec Table (Driver, Passenger, Rear + lengths/connectors)
-            _WipersSpecCard(result: result),
+            if (!result.isPlateLookup ||
+                result.wipersByPosition.isNotEmpty)
+              _WipersSpecCard(result: result),
+
+            if (result.isPlateLookup && result.partsByCategory.isEmpty)
+              const _PlateLookupPartsHintCard(),
 
             // 5. Battery & Any Additional Part Categories
             for (final category in otherCategories) ...<Widget>[
@@ -502,7 +510,49 @@ class _VehicleIdentityBanner extends StatelessWidget {
             ),
           ],
           const SizedBox(height: 6),
-          _InlineVinStrip(vin: result.vin),
+          _InlineVinStrip(
+            vin: result.displayIdentifier,
+            label: result.isPlateLookup ? 'PLATE' : 'VIN',
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _PlateLookupPartsHintCard extends StatelessWidget {
+  const _PlateLookupPartsHintCard();
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+
+    return Container(
+      decoration: BoxDecoration(
+        color: colorScheme.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: colorScheme.outlineVariant.withValues(alpha: 0.7),
+        ),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      child: Row(
+        children: <Widget>[
+          Icon(
+            Icons.info_outline_rounded,
+            size: 18,
+            color: colorScheme.primary,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              'License plate lookup provides vehicle specs, engine oil, and fluid capacities. Scan the VIN for filter, wiper, and battery part numbers.',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
         ],
       ),
     );
@@ -510,9 +560,13 @@ class _VehicleIdentityBanner extends StatelessWidget {
 }
 
 class _InlineVinStrip extends StatelessWidget {
-  const _InlineVinStrip({required this.vin});
+  const _InlineVinStrip({
+    required this.vin,
+    this.label = 'VIN',
+  });
 
   final String vin;
+  final String label;
 
   @override
   Widget build(BuildContext context) {
@@ -531,7 +585,7 @@ class _InlineVinStrip extends StatelessWidget {
       child: Row(
         children: <Widget>[
           Text(
-            'VIN',
+            label,
             style: theme.textTheme.labelSmall?.copyWith(
               color: colorScheme.onSurfaceVariant,
               fontWeight: FontWeight.w800,

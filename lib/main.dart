@@ -3,7 +3,9 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 import 'package:vinkit_app/screens/scanner_screen.dart';
 import 'package:vinkit_app/services/crash_reporting_service.dart';
+import 'package:vinkit_app/services/plate_lookup_service.dart';
 import 'package:vinkit_app/services/scanner_feedback_service.dart';
+import 'package:vinkit_app/services/stomp_zone_plate_service.dart';
 import 'package:vinkit_app/services/stomp_zone_vin_service.dart';
 import 'package:vinkit_app/services/vin_history_service.dart';
 import 'package:vinkit_app/services/vin_lookup_controller.dart';
@@ -39,6 +41,7 @@ class VinKitApp extends StatefulWidget {
   const VinKitApp({
     super.key,
     this.vinLookupService,
+    this.plateLookupService,
     this.validator = const VinValidator(),
     this.feedbackService = const PlatformScannerFeedbackService(),
     this.ocrService,
@@ -50,6 +53,9 @@ class VinKitApp extends StatefulWidget {
 
   /// Optional [VinLookupService] override; defaults to [StompZoneVinService].
   final VinLookupService? vinLookupService;
+
+  /// Optional [PlateLookupService] override; defaults to [StompZonePlateService].
+  final PlateLookupService? plateLookupService;
 
   /// Validator instance shared across scanner, OCR, and manual VIN entry flows.
   final VinValidator validator;
@@ -79,6 +85,8 @@ class VinKitApp extends StatefulWidget {
 class _VinKitAppState extends State<VinKitApp> {
   late final VinLookupService _service;
   late final bool _ownsService;
+  late final PlateLookupService _plateService;
+  late final bool _ownsPlateService;
   late final CrashReportingService _crashReportingService;
   late final bool _ownsCrashReportingService;
   late final VinHistoryService _historyService;
@@ -93,6 +101,8 @@ class _VinKitAppState extends State<VinKitApp> {
     _ownsService = widget.vinLookupService == null;
     _service =
         widget.vinLookupService ?? StompZoneVinService(validator: widget.validator);
+    _ownsPlateService = widget.plateLookupService == null;
+    _plateService = widget.plateLookupService ?? StompZonePlateService();
     _ownsCrashReportingService = widget.crashReportingService == null;
     _crashReportingService =
         widget.crashReportingService ?? CrashReportingService();
@@ -103,6 +113,7 @@ class _VinKitAppState extends State<VinKitApp> {
     }
     _vinController = VinLookupController(
       service: _service,
+      plateService: _plateService,
       validator: widget.validator,
       crashReportingService: _crashReportingService,
       historyService: _historyService,
@@ -132,6 +143,9 @@ class _VinKitAppState extends State<VinKitApp> {
     _vinController.dispose();
     if (_ownsService) {
       _service.dispose();
+    }
+    if (_ownsPlateService) {
+      _plateService.dispose();
     }
     if (_ownsCrashReportingService) {
       _crashReportingService.dispose();

@@ -10,6 +10,7 @@ import 'package:mobile_scanner/mobile_scanner.dart'
 import 'package:permission_handler/permission_handler.dart';
 import 'package:vinkit_app/services/camera_permission_service.dart';
 import 'package:vinkit_app/services/ocr_image_preprocessor.dart';
+import 'package:vinkit_app/services/plate_validator.dart';
 import 'package:vinkit_app/services/vin_frame_assembler.dart';
 import 'package:vinkit_app/services/vin_ocr_service.dart';
 import 'package:vinkit_app/services/vin_validator.dart';
@@ -32,7 +33,11 @@ class OcrCameraView extends StatefulWidget {
     required this.onVinRecognized,
     required this.onManualEntryTap,
     this.isBarcodeMode = false,
+    this.isPlateMode = false,
     this.isContinuous = false,
+    this.plateValidator = const PlateValidator(),
+    this.onPlateRecognized,
+    this.onPlateStateDetected,
     this.onAnalyzeBarcodeImage,
     this.switchCameraSignal,
     this.resetSignal,
@@ -59,8 +64,21 @@ class OcrCameraView extends StatefulWidget {
   /// Whether the active recognition target is barcode (`true`) or OCR (`false`).
   final bool isBarcodeMode;
 
+  /// Whether the active OCR recognition target is a US license plate.
+  final bool isPlateMode;
+
   /// Whether to continuously scan frames (`true`) or capture on button tap (`false`).
   final bool isContinuous;
+
+  /// Validator and OCR extractor for US license plates.
+  final PlateValidator plateValidator;
+
+  /// Called when license plate OCR confirms or snaps a valid plate and optional
+  /// detected US state code.
+  final void Function(String plate, String? detectedState)? onPlateRecognized;
+
+  /// Called when OCR detects a US state name/slogan on a license plate.
+  final ValueChanged<String>? onPlateStateDetected;
 
   /// Analyzes a prepared image file for automotive VIN barcodes.
   final Future<BarcodeCapture?> Function(String imagePath)? onAnalyzeBarcodeImage;
@@ -102,6 +120,7 @@ class _OcrCameraViewState extends State<OcrCameraView>
   static const String _liveOcrRequestId = 'live_ocr';
 
   late final VinFrameAssembler _vinAssembler;
+  final PlateFrameAssembler _plateAssembler = PlateFrameAssembler();
   VinAssemblyProgress? _assemblyProgress;
 
   CameraController? _cameraController;
@@ -184,6 +203,7 @@ class _OcrCameraViewState extends State<OcrCameraView>
 
   void _resetAssemblyProgress() {
     _vinAssembler.reset();
+    _plateAssembler.reset();
     if (_assemblyProgress != null && mounted) {
       setState(() => _assemblyProgress = null);
     } else {
@@ -204,6 +224,7 @@ class _OcrCameraViewState extends State<OcrCameraView>
     }
 
     if (oldWidget.isBarcodeMode != widget.isBarcodeMode ||
+        oldWidget.isPlateMode != widget.isPlateMode ||
         oldWidget.isContinuous != widget.isContinuous ||
         oldWidget.strictness != widget.strictness) {
       _clearStatusMessage();
@@ -1153,6 +1174,11 @@ class _OcrCameraViewState extends State<OcrCameraView>
       return;
     }
 
+    if (widget.isPlateMode) {
+      _handlePlateOcrResult(ocrResult, isManualSnap: isManualSnap);
+      return;
+    }
+
     final lines = ocrResult.orderedLines;
 
     // Live OCR mode: accumulate partial / glare-obstructed reads across frames
@@ -1295,6 +1321,72 @@ class _OcrCameraViewState extends State<OcrCameraView>
     }
   }
 
+  void _handlePlateOcrResult(
+    VinOcrResult ocrResult, {
+    required bool isManualSnap,
+  }) {
+    final extraction = widget.plateValidator.extractFromOcrResult(ocrResult);
+    if (extraction.detectedState != null) {
+      widget.onPlateStateDetected?.call(extraction.detectedState!);
+    }
+
+    if (!isManualSnap && widget.isContinuous) {
+      final consensus = _plateAssembler.addExtraction(extraction);
+      if (consensus == null) {
+        return;
+      }
+      if (consensus.detectedState != null) {
+        widget.onPlateStateDetected?.call(consensus.detectedState!);
+      }
+      if (consensus.isLocked) {
+        _resetAssemblyProgress();
+        _clearStatusMessage();
+        widget.onPlateRecognized?.call(
+          consensus.plate,
+          consensus.detectedState ?? extraction.detectedState,
+        );
+        return;
+      }
+
+      if (consensus.frames >= 2) {
+        final stateTag = consensus.detectedState != null
+            ? ' (${consensus.detectedState})'
+            : '';
+        _setTransientBanner(
+          'Plate: ${consensus.plate}$stateTag — hold steady...',
+          isError: false,
+          actionLabel: 'Use',
+          onAction: () {
+            _resetAssemblyProgress();
+            _clearStatusMessage();
+            widget.onPlateRecognized?.call(
+              consensus.plate,
+              consensus.detectedState ?? extraction.detectedState,
+            );
+          },
+          autoClearAfter: const Duration(seconds: 3),
+        );
+      }
+      return;
+    }
+
+    final top = extraction.topCandidate;
+    if (top != null && top.score >= 30) {
+      _clearStatusMessage();
+      widget.onPlateRecognized?.call(top.text, extraction.detectedState);
+      return;
+    }
+
+    if (isManualSnap) {
+      _setTransientBanner(
+        'No license plate detected — center the plate or enter manually',
+        isError: true,
+        actionLabel: 'Manual',
+        onAction: () => widget.onManualEntryTap(top?.text),
+      );
+    }
+  }
+
   Future<void> _captureAndAnalyzePhoto({
     bool isFromContinuousFallback = false,
   }) async {
@@ -1427,6 +1519,11 @@ class _OcrCameraViewState extends State<OcrCameraView>
           ? 'Align VIN barcode ($strictnessLabel$hdrTag)'
           : 'Align VIN barcode & tap Snap ($strictnessLabel$hdrTag)';
     }
+    if (widget.isPlateMode) {
+      return widget.isContinuous
+          ? 'Align license plate — live scanning$hdrTag'
+          : 'Align license plate & tap Snap$hdrTag';
+    }
     return widget.isContinuous
         ? 'Live OCR scanning printed VIN ($strictnessLabel$hdrTag)'
         : 'Align printed VIN & tap Snap ($strictnessLabel$hdrTag)';
@@ -1458,11 +1555,19 @@ class _OcrCameraViewState extends State<OcrCameraView>
     if (!showSnapButton) {
       snapLabel = null;
     } else if (_isProcessingFrame) {
-      snapLabel = widget.isBarcodeMode ? 'Scanning...' : 'Reading VIN...';
+      snapLabel = widget.isBarcodeMode
+          ? 'Scanning...'
+          : widget.isPlateMode
+              ? 'Reading Plate...'
+              : 'Reading VIN...';
     } else if (!widget.isBarcodeMode && _isPreparingModels) {
       snapLabel = 'Preparing OCR...';
     } else {
-      snapLabel = widget.isBarcodeMode ? 'Snap Barcode' : 'Snap VIN (OCR)';
+      snapLabel = widget.isBarcodeMode
+          ? 'Snap Barcode'
+          : widget.isPlateMode
+              ? 'Snap Plate'
+              : 'Snap VIN (OCR)';
     }
 
     return Stack(
@@ -1541,9 +1646,10 @@ class _OcrCameraViewState extends State<OcrCameraView>
           statusIsError: _statusMessage != null ? _statusIsError : true,
           statusActionLabel: _statusActionLabel,
           onStatusAction: _statusAction,
-          assemblyProgress: (!widget.isBarcodeMode && widget.isContinuous)
-              ? _assemblyProgress
-              : null,
+          assemblyProgress:
+              (!widget.isBarcodeMode && !widget.isPlateMode && widget.isContinuous)
+                  ? _assemblyProgress
+                  : null,
           onResetAssembly: _resetAssemblyProgress,
           onEditAssembly: (partial) => widget.onManualEntryTap(partial),
         ),

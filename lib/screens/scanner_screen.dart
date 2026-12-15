@@ -5,10 +5,12 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
+import 'package:vinkit_app/models/vin_history_entry.dart';
 import 'package:vinkit_app/screens/vehicle_result_screen.dart';
 import 'package:vinkit_app/services/camera_permission_service.dart';
 import 'package:vinkit_app/services/crash_reporting_service.dart';
 import 'package:vinkit_app/services/ocr_image_preprocessor.dart';
+import 'package:vinkit_app/services/plate_validator.dart';
 import 'package:vinkit_app/services/scanner_feedback_service.dart';
 import 'package:vinkit_app/services/vin_history_service.dart';
 import 'package:vinkit_app/services/vin_lookup_controller.dart';
@@ -17,6 +19,7 @@ import 'package:vinkit_app/services/vin_validator.dart';
 import 'package:vinkit_app/widgets/camera_fallback_manual_view.dart';
 import 'package:vinkit_app/widgets/camera_permission_view.dart';
 import 'package:vinkit_app/widgets/desktop_vin_entry_view.dart';
+import 'package:vinkit_app/widgets/manual_plate_sheet.dart';
 import 'package:vinkit_app/widgets/manual_vin_sheet.dart';
 import 'package:vinkit_app/widgets/ocr_camera_view.dart';
 import 'package:vinkit_app/widgets/scanner_controls.dart';
@@ -33,6 +36,9 @@ enum ScannerCaptureMode {
   /// On-device plaintext VIN OCR powered by ONNX Runtime Mobile (PaddleOCR v5
   /// on Android) and Apple Vision (on iOS).
   ocr,
+
+  /// On-device US license plate OCR & lookup via `plate.stomp.zone`.
+  plate,
 }
 
 /// Active capture cadence on [ScannerScreen] for both Barcode and OCR modes.
@@ -180,6 +186,8 @@ class _ScannerScreenState extends State<ScannerScreen>
   ScannerCaptureMode _captureMode = ScannerCaptureMode.barcode;
   ScannerTriggerMode _barcodeTriggerMode = ScannerTriggerMode.live;
   ScannerTriggerMode _ocrTriggerMode = ScannerTriggerMode.snap;
+  ScannerTriggerMode _plateTriggerMode = ScannerTriggerMode.live;
+  String _selectedPlateState = UsStates.defaultStateCode;
   late VinScanStrictness _strictness;
   bool _isSwitchingCameraBackend = false;
 
@@ -216,15 +224,15 @@ class _ScannerScreenState extends State<ScannerScreen>
           widget.ocrViewBuilder != null);
 
   /// Active trigger mode (`Live` or `Snap`) for the currently selected mode.
-  ScannerTriggerMode get _activeTriggerMode =>
-      _captureMode == ScannerCaptureMode.barcode
-          ? _barcodeTriggerMode
-          : _ocrTriggerMode;
+  ScannerTriggerMode get _activeTriggerMode => switch (_captureMode) {
+        ScannerCaptureMode.barcode => _barcodeTriggerMode,
+        ScannerCaptureMode.ocr => _ocrTriggerMode,
+        ScannerCaptureMode.plate => _plateTriggerMode,
+      };
 
-  /// On Android, use the unified [OcrCameraView] across all 4 combinations
-  /// (`Barcode Live/Snap`, `OCR Live/Snap`) so Exposure/Gamma/HDR work
-  /// everywhere and mode switching is instantaneous with zero camera reopen.
-  /// On iOS, use [OcrCameraView] for OCR (Live/Snap) and Barcode Snap, keeping
+  /// On Android, use the unified [OcrCameraView] across all combinations so
+  /// Exposure/Gamma/HDR work everywhere and mode switching is instantaneous.
+  /// On iOS, use [OcrCameraView] for OCR, Plate, and Barcode Snap, keeping
   /// [MobileScanner] for Barcode Live.
   bool get _usesUnifiedCameraView {
     if (!_supportsSnapAndLighting) {
@@ -234,6 +242,7 @@ class _ScannerScreenState extends State<ScannerScreen>
       return true;
     }
     return _captureMode == ScannerCaptureMode.ocr ||
+        _captureMode == ScannerCaptureMode.plate ||
         _activeTriggerMode == ScannerTriggerMode.snap;
   }
 
@@ -568,7 +577,9 @@ class _ScannerScreenState extends State<ScannerScreen>
     if (_captureMode == targetMode) {
       return;
     }
-    if (targetMode == ScannerCaptureMode.ocr && !_supportsOcr) {
+    if ((targetMode == ScannerCaptureMode.ocr ||
+            targetMode == ScannerCaptureMode.plate) &&
+        !_supportsOcr) {
       return;
     }
     await _applyModeTransition(() {
@@ -581,12 +592,22 @@ class _ScannerScreenState extends State<ScannerScreen>
       return;
     }
     await _applyModeTransition(() {
-      if (_captureMode == ScannerCaptureMode.barcode) {
-        _barcodeTriggerMode = targetTrigger;
-      } else {
-        _ocrTriggerMode = targetTrigger;
+      switch (_captureMode) {
+        case ScannerCaptureMode.barcode:
+          _barcodeTriggerMode = targetTrigger;
+        case ScannerCaptureMode.ocr:
+          _ocrTriggerMode = targetTrigger;
+        case ScannerCaptureMode.plate:
+          _plateTriggerMode = targetTrigger;
       }
     });
+  }
+
+  void _setSelectedPlateState(String stateCode) {
+    final normalized = UsStates.normalizeCode(stateCode);
+    if (normalized != null && normalized != _selectedPlateState && mounted) {
+      setState(() => _selectedPlateState = normalized);
+    }
   }
 
   void _setStrictness(VinScanStrictness strictness) {
@@ -696,6 +717,36 @@ class _ScannerScreenState extends State<ScannerScreen>
       return;
     }
     await _openVehicleResultScreen(vin, startLookup: false);
+  }
+
+  void _triggerValidPlateLock(String plate, String? detectedState) {
+    if (_isScanLocked || !mounted) {
+      return;
+    }
+    final resolvedState =
+        UsStates.normalizeCode(detectedState) ?? _selectedPlateState;
+    if (resolvedState != _selectedPlateState) {
+      setState(() => _selectedPlateState = resolvedState);
+    }
+    _isScanLocked = true;
+    _clearStatusMessage();
+    unawaited(_handleConfirmedPlateScan(plate, resolvedState));
+  }
+
+  Future<void> _handleConfirmedPlateScan(String plate, String state) async {
+    final feedbackFuture = widget.feedbackService.playValidScanFeedback();
+    unawaited(widget.vinController.lookupPlate(plate: plate, state: state));
+    if (!_usesUnifiedCameraView) {
+      unawaited(_stopScanning());
+    }
+    try {
+      await feedbackFuture;
+    } catch (_) {}
+    await Future<void>.delayed(_beepTransitionLead);
+    if (!mounted) {
+      return;
+    }
+    await _openPlateResultScreen(plate: plate, state: state, startLookup: false);
   }
 
   void _onBarcodeDetected(BarcodeCapture capture) {
@@ -829,6 +880,168 @@ class _ScannerScreenState extends State<ScannerScreen>
     }
   }
 
+  Future<void> _openManualPlateSheet({
+    String? initialPlate,
+    String? initialState,
+    bool alreadyLocked = false,
+  }) async {
+    if ((!alreadyLocked && _isScanLocked) || !mounted) {
+      return;
+    }
+    setState(() => _isScanLocked = true);
+    if (!_usesUnifiedCameraView) {
+      unawaited(_stopScanning());
+    }
+
+    final submission = await showModalBottomSheet<PlateEntrySubmission>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => ManualPlateSheet(
+        initialPlate: initialPlate,
+        initialState: initialState ?? _selectedPlateState,
+      ),
+    );
+
+    if (!mounted) {
+      return;
+    }
+
+    if (submission != null) {
+      setState(() => _selectedPlateState = submission.state);
+      await _openPlateResultScreen(
+        plate: submission.plate,
+        state: submission.state,
+      );
+      return;
+    }
+
+    setState(() => _isScanLocked = false);
+    if (!_usesUnifiedCameraView && _isCameraGranted) {
+      await _resumeCamera();
+    }
+  }
+
+  Future<void> _openPlateStatePicker() async {
+    if (_isScanLocked || !mounted) {
+      return;
+    }
+    final picked = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (sheetContext) {
+        return SafeArea(
+          top: false,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(sheetContext).height * 0.72,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 8, 12, 8),
+                  child: Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: Text(
+                          'Select License Plate State',
+                          style: Theme.of(sheetContext)
+                              .textTheme
+                              .titleMedium
+                              ?.copyWith(fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                      IconButton(
+                        onPressed: () => Navigator.of(sheetContext).pop(),
+                        icon: const Icon(Icons.close_rounded),
+                      ),
+                    ],
+                  ),
+                ),
+                Flexible(
+                  child: ListView(
+                    shrinkWrap: true,
+                    children: UsStates.byCode.entries.map((entry) {
+                      final isSelected = entry.key == _selectedPlateState;
+                      return ListTile(
+                        dense: true,
+                        selected: isSelected,
+                        leading: Text(
+                          entry.key,
+                          style: const TextStyle(
+                            fontFamily: 'monospace',
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                        title: Text(entry.value),
+                        trailing: isSelected
+                            ? const Icon(Icons.check_rounded, size: 18)
+                            : null,
+                        onTap: () => Navigator.of(sheetContext).pop(entry.key),
+                      );
+                    }).toList(growable: false),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+
+    if (picked != null) {
+      _setSelectedPlateState(picked);
+    }
+  }
+
+  Future<void> _openPlateResultScreen({
+    required String plate,
+    required String state,
+    bool startLookup = true,
+  }) async {
+    if (!mounted) {
+      return;
+    }
+    setState(() => _isScanLocked = true);
+    if (startLookup) {
+      unawaited(widget.vinController.lookupPlate(plate: plate, state: state));
+    }
+
+    final closeAction = await Navigator.of(context).push<VehicleResultAction>(
+      MaterialPageRoute<VehicleResultAction>(
+        builder: (_) => VehicleResultScreen(
+          controller: widget.vinController,
+        ),
+      ),
+    );
+
+    if (!mounted) {
+      return;
+    }
+
+    widget.vinController.reset();
+
+    if (closeAction == VehicleResultAction.enterDifferentVin) {
+      if (_supportsCameraScanner && _canUseCameraFeatures) {
+        await _openManualPlateSheet(
+          initialPlate: plate,
+          initialState: state,
+          alreadyLocked: true,
+        );
+        return;
+      }
+      setState(() => _isScanLocked = false);
+      return;
+    }
+
+    setState(() => _isScanLocked = false);
+    if (!_usesUnifiedCameraView && _isCameraGranted) {
+      await _resumeCamera();
+    }
+  }
+
   Future<void> _openHistorySheet() async {
     if (_isScanLocked || !mounted) {
       return;
@@ -838,7 +1051,7 @@ class _ScannerScreenState extends State<ScannerScreen>
       unawaited(_stopScanning());
     }
 
-    final selectedVin = await showModalBottomSheet<String>(
+    final selectedEntry = await showModalBottomSheet<VinHistoryEntry>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
@@ -851,9 +1064,18 @@ class _ScannerScreenState extends State<ScannerScreen>
       return;
     }
 
-    if (selectedVin != null && selectedVin.isNotEmpty) {
-      await _openVehicleResultScreen(selectedVin);
-      return;
+    if (selectedEntry != null) {
+      if (selectedEntry.isPlateEntry) {
+        await _openPlateResultScreen(
+          plate: selectedEntry.plate!,
+          state: selectedEntry.plateState ?? _selectedPlateState,
+        );
+        return;
+      }
+      if (selectedEntry.vin.isNotEmpty) {
+        await _openVehicleResultScreen(selectedEntry.vin);
+        return;
+      }
     }
 
     setState(() => _isScanLocked = false);
@@ -1093,6 +1315,11 @@ class _ScannerScreenState extends State<ScannerScreen>
           historyCount: _historyService.count,
           onOpenSettings: () => unawaited(_openSettingsSheet()),
           onSubmitVin: _triggerValidVinLock,
+          onSubmitPlate: widget.vinController.supportsPlateLookup
+              ? (plate, state) => _triggerValidPlateLock(plate, state)
+              : null,
+          selectedPlateState: _selectedPlateState,
+          onPlateStateChanged: _setSelectedPlateState,
         ),
       );
     }
@@ -1100,8 +1327,11 @@ class _ScannerScreenState extends State<ScannerScreen>
     final viewportSize = MediaQuery.sizeOf(context);
     final width = viewportSize.width;
     final height = viewportSize.height;
+    final isPlateMode = _captureMode == ScannerCaptureMode.plate;
     final scanWidth = math.min(width * 0.88, 420.0);
-    const scanHeight = 104.0;
+    final scanHeight = isPlateMode
+        ? math.min(scanWidth * 0.48, 172.0)
+        : 104.0;
     final scanCenterY = math.max(220.0, height * 0.41);
     final scanWindow = Rect.fromCenter(
       center: Offset(width / 2, scanCenterY),
@@ -1161,14 +1391,20 @@ class _ScannerScreenState extends State<ScannerScreen>
                     scanWindow: scanWindow,
                     isPaused: _isScanLocked,
                     isBarcodeMode: isBarcodeMode,
+                    isPlateMode: isPlateMode,
                     isContinuous: isContinuous,
                     onAnalyzeBarcodeImage: _analyzeBarcodeImage,
                     switchCameraSignal: _switchCameraSignal,
                     resetSignal: _resetScannerSignal,
                     preprocessor: widget.imagePreprocessor,
                     onVinRecognized: _triggerValidVinLock,
-                    onManualEntryTap: (initial) =>
-                        unawaited(_openManualEntrySheet(initialVin: initial)),
+                    onPlateRecognized: _triggerValidPlateLock,
+                    onPlateStateDetected: _setSelectedPlateState,
+                    onManualEntryTap: (initial) => unawaited(
+                      isPlateMode
+                          ? _openManualPlateSheet(initialPlate: initial)
+                          : _openManualEntrySheet(initialVin: initial),
+                    ),
                     onSwitchStrictnessToNormal: () =>
                         _setStrictness(VinScanStrictness.normal),
                     onCameraAvailabilityChanged: (available) {
@@ -1391,18 +1627,23 @@ class _ScannerScreenState extends State<ScannerScreen>
                             isMuted: !cameraEnabled,
                             disabledTooltip: cameraDisabledTooltip,
                             onDisabledTap: _showCameraDisabledHint,
-                            options: const <
-                                _HudSegmentOption<ScannerCaptureMode>>[
-                              _HudSegmentOption<ScannerCaptureMode>(
+                            options: <_HudSegmentOption<ScannerCaptureMode>>[
+                              const _HudSegmentOption<ScannerCaptureMode>(
                                 value: ScannerCaptureMode.barcode,
                                 label: 'Barcode',
                                 icon: Icons.qr_code_scanner_rounded,
                               ),
-                              _HudSegmentOption<ScannerCaptureMode>(
+                              const _HudSegmentOption<ScannerCaptureMode>(
                                 value: ScannerCaptureMode.ocr,
                                 label: 'OCR',
                                 icon: Icons.text_fields_rounded,
                               ),
+                              if (widget.vinController.supportsPlateLookup)
+                                const _HudSegmentOption<ScannerCaptureMode>(
+                                  value: ScannerCaptureMode.plate,
+                                  label: 'Plate',
+                                  icon: Icons.directions_car_outlined,
+                                ),
                             ],
                             onChanged: (mode) =>
                                 unawaited(_switchCaptureMode(mode)),
@@ -1432,23 +1673,43 @@ class _ScannerScreenState extends State<ScannerScreen>
                             onChanged: (trigger) =>
                                 unawaited(_switchTriggerMode(trigger)),
                           ),
-                        _HudSegmentedPill<VinScanStrictness>(
-                          selected: _strictness,
-                          enabled: !_isScanLocked,
-                          options: const <_HudSegmentOption<VinScanStrictness>>[
-                            _HudSegmentOption<VinScanStrictness>(
-                              value: VinScanStrictness.normal,
-                              label: 'Normal',
-                              icon: Icons.tune_rounded,
+                        if (isPlateMode)
+                          _HudActionPill(
+                            key: const Key('hud_plate_state_pill'),
+                            icon: Icons.flag_outlined,
+                            label: '$_selectedPlateState ▾',
+                            enabled: !_isScanLocked,
+                            onTap: () => unawaited(_openPlateStatePicker()),
+                          )
+                        else ...<Widget>[
+                          _HudSegmentedPill<VinScanStrictness>(
+                            selected: _strictness,
+                            enabled: !_isScanLocked,
+                            options: const <
+                                _HudSegmentOption<VinScanStrictness>>[
+                              _HudSegmentOption<VinScanStrictness>(
+                                value: VinScanStrictness.normal,
+                                label: 'Normal',
+                                icon: Icons.tune_rounded,
+                              ),
+                              _HudSegmentOption<VinScanStrictness>(
+                                value: VinScanStrictness.strict,
+                                label: 'Strict',
+                                icon: Icons.verified_outlined,
+                              ),
+                            ],
+                            onChanged: _setStrictness,
+                          ),
+                          if (!_supportsOcr &&
+                              widget.vinController.supportsPlateLookup)
+                            _HudActionPill(
+                              key: const Key('hud_manual_plate_pill'),
+                              icon: Icons.directions_car_outlined,
+                              label: 'Plate',
+                              enabled: !_isScanLocked,
+                              onTap: () => unawaited(_openManualPlateSheet()),
                             ),
-                            _HudSegmentOption<VinScanStrictness>(
-                              value: VinScanStrictness.strict,
-                              label: 'Strict',
-                              icon: Icons.verified_outlined,
-                            ),
-                          ],
-                          onChanged: _setStrictness,
-                        ),
+                        ],
                       ],
                     ),
                   ],
@@ -1591,5 +1852,63 @@ class _HudSegmentedPill<T> extends StatelessWidget {
       );
     }
     return pill;
+  }
+}
+
+class _HudActionPill extends StatelessWidget {
+  const _HudActionPill({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.enabled = true,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+  final bool enabled;
+
+  @override
+  Widget build(BuildContext context) {
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.72),
+        borderRadius: BorderRadius.circular(22),
+        border: Border.all(
+          color: Colors.white.withValues(alpha: 0.18),
+        ),
+      ),
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(22),
+        child: InkWell(
+          onTap: enabled ? onTap : null,
+          borderRadius: BorderRadius.circular(22),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(
+                  icon,
+                  size: 14,
+                  color: Colors.white.withValues(alpha: 0.9),
+                ),
+                const SizedBox(width: 5),
+                Text(
+                  label,
+                  style: TextStyle(
+                    color: Colors.white.withValues(alpha: 0.95),
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }

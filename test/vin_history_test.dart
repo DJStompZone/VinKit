@@ -263,7 +263,7 @@ void main() {
           ),
         ],
       );
-      String? selectedVin;
+      VinHistoryEntry? selectedEntry;
 
       await tester.pumpWidget(
         MaterialApp(
@@ -273,7 +273,7 @@ void main() {
               body: Center(
                 child: ElevatedButton(
                   onPressed: () async {
-                    selectedVin = await showModalBottomSheet<String>(
+                    selectedEntry = await showModalBottomSheet<VinHistoryEntry>(
                       context: context,
                       isScrollControlled: true,
                       builder: (_) => VinHistorySheet(
@@ -319,7 +319,7 @@ void main() {
       await tester.tap(find.byKey(const Key('history_entry_$_explorerVin')));
       await tester.pumpAndSettle();
 
-      expect(selectedVin, _explorerVin);
+      expect(selectedEntry?.vin, _explorerVin);
       historyService.dispose();
     });
   });
